@@ -139,9 +139,38 @@ jobs:
             curl -fsSIL --retry 3 -o /dev/null "$url"
           done < "$RUNNER_TEMP/urls"
 
+  # المصدرُ المفكوك لكلّ منصّةٍ كامل: يُضبط بمترجم النظام، ويُسأل ninja عن كلّ خطوة، ويُبنى llvm-tblgen
+  # (build_llvm.py --check-source). فمجلّدٌ ناقصٌ من المصدر يظهر هنا في دقائق، لا على الأجهزة الستّة بعد تنزيلها
+  # وفكّها. ولا يمسك ما يخصّ Apple وWindows في ملفّات CMake، ولا المترجماتِ وأدواتِ المنصّات.
+  source:
+    name: llvm (source)
+    needs: changes
+    if: needs.changes.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: check source
+        run: |
+          python -m pip install --disable-pip-version-check ninja==1.13.2
+          cmake --version
+          ninja --version
+          python tools/llvm_build/build_llvm.py --check-source --work "$RUNNER_TEMP/source"
+
   build:
     name: llvm (${{ matrix.host }})
-    needs: [changes, preflight]
+    needs: [changes, preflight, source]
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.matrix) }}
@@ -222,7 +251,7 @@ jobs:
   # المنصّات قياسٌ باسمٍ آخر، «llvm (measure)»، فلا يكتب فوق حكمٍ ناجح. وإن فشل عملُ changes فالاسمُ اسمُ الحكم.
   verdict:
     name: ${{ needs.changes.outputs.full == 'false' && 'llvm (measure)' || 'llvm (verdict)' }}
-    needs: [changes, preflight, build]
+    needs: [changes, preflight, source, build]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -247,6 +276,7 @@ jobs:
           DIGEST: ${{ needs.changes.outputs.digest }}
           CHANGES: ${{ needs.changes.result }}
           PREFLIGHT: ${{ needs.preflight.result }}
+          SOURCE: ${{ needs.source.result }}
           BUILT: ${{ needs.build.result }}
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           BEFORE: ${{ github.event.before }}
@@ -254,7 +284,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
-          echo "changes=$CHANGES recipe=$RECIPE build=$BUILD reuse=$REUSE full=$FULL digest=$DIGEST preflight=$PREFLIGHT build_result=$BUILT"
+          echo "changes=$CHANGES recipe=$RECIPE build=$BUILD reuse=$REUSE full=$FULL digest=$DIGEST preflight=$PREFLIGHT source=$SOURCE build_result=$BUILT"
           python3 tools/llvm_build/ci_decide.py verdict
 
   publish:

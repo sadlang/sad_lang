@@ -5,6 +5,7 @@
 #   python tools/llvm_build/build_llvm.py --host windows-x64 --work C:\llvm
 #   python tools/llvm_build/build_llvm.py --host linux-x64 --work /mnt/llvm --package dist
 #   python tools/llvm_build/build_llvm.py --host macos-arm64 --work ~/llvm --dry-run
+#   python tools/llvm_build/build_llvm.py --check-source --work /tmp/src     (فحصُ المصدر لكلّ المنصّات، في دقائق)
 #
 # في مجلّد العمل:
 #   dl-<v>/              ما نُزِّل، ويُتحقَّق من بصمته قبل كلّ استعمال
@@ -36,8 +37,20 @@ STAMP = "sad-llvm-build.toml"
 USER_AGENT = "sad-llvm-build"
 HOSTS = ("windows-x64", "windows-arm64", "linux-x64", "linux-arm64", "macos-x64", "macos-arm64")
 
-# مجلّداتُ المصدر التي يحتاجها بناءُ LLVM دائمًا. وlibunwind لترويساتٍ يستعملها lld.
-SOURCE_ALWAYS = ("llvm", "cmake", "third-party", "libunwind")
+# مجلّداتُ المصدر التي يحتاجها بناءُ LLVM دائمًا. وlibunwind لترويساتٍ يستعملها lld. وlibc جذرًا لترويساتٍ
+# يستعملها LLVM نفسُه في 23.1.3 (cmake/Modules/FindLibcCommonUtils.cmake، وAPFloat.cpp): بدونه يقف cmake
+# برسالة «LLVM libc is not found».
+SOURCE_ALWAYS = ("llvm", "cmake", "third-party", "libunwind", "libc")
+# تعريفاتُ cmake التي تخصّ مترجمَ المنصّة وهويّتها، فتُسقط في فحص المصدر (--check-source) الذي يضبط بمترجم
+# النظام على لينكس. وما سواها (المشاريع، ومكتباتُ التشغيل، والخيارات) يبقى، فيُضبط ما يُفكّ لكلّ منصّةٍ فعلًا.
+HOST_ONLY_KEYS = frozenset({
+    "CMAKE_C_COMPILER", "CMAKE_CXX_COMPILER", "CMAKE_LINKER", "CMAKE_AR", "CMAKE_MT", "CMAKE_MSVC_RUNTIME_LIBRARY",
+    "LLVM_USE_LINKER", "LLVM_ENABLE_LIBCXX", "LLVM_STATIC_LINK_CXX_STDLIB", "CMAKE_CXX_STANDARD_LIBRARIES",
+    "CMAKE_OSX_ARCHITECTURES", "CMAKE_OSX_DEPLOYMENT_TARGET", "LLVM_HOST_TRIPLE", "LLVM_DEFAULT_TARGET_TRIPLE",
+    "LLVM_BUILD_LLVM_C_DYLIB",
+})
+# وفي ضبط runtimes/ وحده (مكتباتُ التشغيل) ما يخصّه وحده من التعريفات.
+RUNTIMES_KEYS = ("CMAKE_BUILD_TYPE", "LLVM_ENABLE_RUNTIMES", "COMPILER_RT_")
 # ما يُفكّ من bin/ في الحزمة الرسميّة: المترجمُ والرابطُ وأدواتُ الأرشيف والملفّات الثنائيّة التي يبحث عنها CMake
 # بجوار المترجم. والباقي (نحو ٥ غيغابايت على لينكس) لا يحتاجه البناء، ويضيق به قرصُ جهاز التكامل المستمرّ.
 BOOTSTRAP_TOOLS = re.compile(
@@ -477,12 +490,82 @@ def package(install: Path, name: str, out_dir: Path) -> None:
     log(f"{archive.name}: {archive.stat().st_size} بايت، sha256 {digest}")
 
 
+def source_check_definitions(recipe: dict, entry: dict, runtimes: bool = False) -> list[str]:
+    # تعريفاتُ المنصّة بلا ما يخصّ مترجمَها وهويّتها، ولـruntimes/ ما يخصّه وحده.
+    values = {key: value for key, value in {**recipe["cmake"], **entry.get("cmake", {})}.items()
+              if key not in HOST_ONLY_KEYS}
+    if runtimes:
+        values = {key: value for key, value in values.items() if key.startswith(RUNTIMES_KEYS)}
+    else:
+        values["LLVM_TARGETS_TO_BUILD"] = ";".join(recipe["llvm"]["targets"])
+    return [f"-D{key}={value}" for key, value in values.items()]
+
+
+def run_quiet(command: list[str]) -> None:
+    # كـrun، والخرجُ لا يُطبع إلّا إن فشل (ninja -n يطبع آلاف الأسطر). وstderr في stdout بترتيبه، فتبقى رسالةُ
+    # الخطأ بين آخر الأسطر بجوار ما سبقها.
+    log(" ".join(command))
+    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    if result.returncode != 0:
+        print("\n".join(result.stdout.splitlines()[-60:]), file=sys.stderr, flush=True)
+        fail(f"فشل الأمر (رمز الخروج {result.returncode})")
+
+
+def check_source(recipe: dict, work: Path) -> None:
+    # فحصُ المصدر قبل ساعات البناء على الأجهزة الستّة: يُفكّ ما يُفكّ لكلّ منصّة بالمرشِّح نفسه، ثمّ يُضبط
+    # llvm/ بمترجم النظام (وruntimes/ وحده حيث تُبنى مكتباتُ التشغيل، فهي تُضبط وقتَ البناء)، ثمّ يُسأل ninja
+    # عن كلّ خطوةٍ في all وinstall دون تنفيذها، ثمّ يُبنى llvm-tblgen مرّةً فيُترجم Support بترويساته كلّها.
+    # فمجلّدٌ ناقصٌ من المصدر يظهر هنا في دقائق. ولا يمسك ما يخصّ Apple وWindows في ملفّات CMake، ولا المترجمات.
+    version = recipe["llvm"]["version"]
+    cmake_exe, ninja_exe = shutil.which("cmake"), shutil.which("ninja")
+    if not cmake_exe or not ninja_exe:
+        fail("ليس في PATH: " + " ".join(tool for tool, exe in (("cmake", cmake_exe), ("ninja", ninja_exe)) if not exe))
+    source = fetch(recipe["llvm"]["source_url"], recipe["llvm"]["source_sha256"], work / f"dl-{version}")
+    trees: dict[tuple[str, ...], Path] = {}
+    built_tblgen = False
+    for host in HOSTS:
+        entry = host_entry(recipe, host)
+        values = {**recipe["cmake"], **entry.get("cmake", {})}
+        projects = tuple(sorted(source_projects(values)))
+        if projects not in trees:
+            # يُفكّ من جديدٍ كلَّ مرّة: extract يأخذ مجلّدًا موجودًا كما هو، فلو بقي فكٌّ بمرشِّحٍ أقدم (بـlibc مثلًا)
+            # لنجح الفحصُ على مصدرٍ غيرِ الذي يُفكّ على الأجهزة.
+            parent = work / f"src-{'+'.join(projects) or 'llvm'}"
+            if parent.exists():
+                shutil.rmtree(parent)
+            trees[projects] = extract(source, parent, keep_source(list(projects)))
+        src = trees[projects]
+        build = work / f"build-{host}"
+        if build.exists():
+            shutil.rmtree(build)
+        run_quiet([cmake_exe, "-G", "Ninja", "-S", str(src / "llvm"), "-B", str(build),
+                   f"-DCMAKE_MAKE_PROGRAM={Path(ninja_exe).as_posix()}", *source_check_definitions(recipe, entry)])
+        run_quiet([ninja_exe, "-C", str(build), "-n", "all"])
+        run_quiet([ninja_exe, "-C", str(build), "-n", "install"])
+        if values["LLVM_ENABLE_RUNTIMES"]:
+            runtimes = work / f"build-{host}-runtimes"
+            if runtimes.exists():
+                shutil.rmtree(runtimes)
+            run_quiet([cmake_exe, "-G", "Ninja", "-S", str(src / "runtimes"), "-B", str(runtimes),
+                       f"-DCMAKE_MAKE_PROGRAM={Path(ninja_exe).as_posix()}",
+                       *source_check_definitions(recipe, entry, runtimes=True)])
+        if not built_tblgen:
+            run_quiet([ninja_exe, "-C", str(build), "llvm-tblgen"])
+            built_tblgen = True
+        log(f"مصدرُ {host} كامل")
+    # ضبطُ runtimes/ هنا بـgcc على لينكس، وفي البناء عبر llvm/runtimes بـClang المبنيّ على Darwin.
+    log("المصدرُ كاملٌ لكلّ المنصّات. وما يخصّ Apple وWindows في ملفّات CMake، وcompiler-rt على Darwin، "
+        "يُعرف في البناء نفسه")
+
+
 def main() -> None:
     sys.stdout.reconfigure(encoding="utf-8")
     sys.stderr.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="Build the pinned LLVM (Q-7).")
-    parser.add_argument("--host", required=True, choices=HOSTS)
+    parser.add_argument("--host", choices=HOSTS, help="المنصّةُ التي تُبنى (إلّا مع --check-source)")
     parser.add_argument("--work", required=True, type=Path, help="مجلّدُ العمل")
+    parser.add_argument("--check-source", action="store_true",
+                        help="يفحص المصدرَ المفكوك لكلّ المنصّات بضبط cmake بمترجم النظام، ولا يبني LLVM")
     parser.add_argument("--jobs", type=int, default=0, help="عددُ مهامّ Ninja (الافتراضيّ: كلُّ الأنوية)")
     parser.add_argument("--dry-run", action="store_true", help="يطبع أمرَ cmake ولا يبني")
     parser.add_argument("--force", action="store_true", help="يكتب فوق تثبيتٍ موجود")
@@ -495,6 +578,13 @@ def main() -> None:
     recipe, raw = load_recipe()
     if recipe.get("schema") != 1:
         fail("صيغةُ الوصفة غيرُ معروفة")
+    if args.check_source:
+        if args.host is not None:
+            parser.error("--check-source يفحص المنصّاتِ كلَّها، فلا يُعطى --host")
+        check_source(recipe, args.work.expanduser().resolve())
+        return
+    if args.host is None:
+        parser.error("--host مطلوب للبناء")
     entry = host_entry(recipe, args.host)
     version = recipe["llvm"]["version"]
     work = args.work.expanduser().resolve()

@@ -135,8 +135,9 @@ def decide_verdict(env: dict[str, str], prior_digests: list[str]) -> tuple[bool,
                        "أو شغّله باليد بـhosts=all. وإن كان بناءٌ جارٍ فأعد تشغيلَ هذا بعد أن ينتهي"), False
     if env.get("BUILD") != "true":
         return False, "غيّر الطلبُ وصفةَ LLVM ولم تُبنَ. ضع الوسمَ llvm-build ليُبنى على المنصّات الستّ", False
-    if env.get("PREFLIGHT") != "success" or env.get("BUILT") != "success":
-        return False, f"لم ينجح البناء (preflight={env.get('PREFLIGHT')}، build={env.get('BUILT')})", False
+    if any(env.get(job) != "success" for job in ("PREFLIGHT", "SOURCE", "BUILT")):
+        return False, (f"لم ينجح البناء (preflight={env.get('PREFLIGHT')}، source={env.get('SOURCE')}، "
+                       f"build={env.get('BUILT')})"), False
     if not full:
         return True, "نجح البناءُ على المنصّات المطلوبة. وهو قياسٌ لا حكم", False
     return True, f"بُنيت الوصفة ({digest[:12]}) ونجحت على المنصّات الستّ", True
