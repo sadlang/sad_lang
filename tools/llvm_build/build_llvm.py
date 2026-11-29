@@ -22,6 +22,7 @@ import http.client
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -293,6 +294,15 @@ def xcode_environment(entry: dict) -> tuple[dict[str, str], dict[str, str]]:
     return env, {"xcode": wanted, "xcode_build": build, "macos_sdk": sdk}
 
 
+def toolchain_environment(host: str, entry: dict) -> tuple[dict[str, str], dict[str, str]]:
+    # بيئةُ أدوات المنصّة المثبَّتة، وما يُسجَّل منها في الختم (وفي مفتاح ccache).
+    if host.startswith("windows-"):
+        return msvc_environment(entry)
+    if host.startswith("macos-"):
+        return xcode_environment(entry)
+    return dict(os.environ), {}
+
+
 def cmake_definitions(recipe: dict, entry: dict, bootstrap: Path | None) -> list[str]:
     values = dict(recipe["cmake"])
     values.update(entry.get("cmake", {}))
@@ -316,14 +326,137 @@ def tool_version(tool: str, env: dict[str, str] | None) -> str:
 def run(command: list[str], env: dict[str, str] | None, deadline: float | None = None) -> None:
     # deadline وقتٌ مطلق (time.monotonic): يُوقَف الأمرُ عنده برسالة، قبل أن يقتل التكاملُ المستمرّ المهمّةَ
     # بلا أثر، فتُعرف النسبةُ المنجزة من سجلّ ninja.
+    # ويُشغَّل في مجموعة عمليّاتٍ وحده، فيُوقَف عند المهلة هو وكلُّ ما أطلقه (المترجماتُ تحت ninja، stop_group)،
+    # لا ninja وحده: فلا تبقى مترجماتٌ تكتب في ذاكرة ccache وهي تُحفظ بعد المهلة.
     log(" ".join(command))
     timeout = None if deadline is None else max(1.0, deadline - time.monotonic())
+    group = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
+             else {"start_new_session": True})
+    process = subprocess.Popen(command, env=env, **group)
     try:
-        result = subprocess.run(command, env=env, timeout=timeout)
+        code = process.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
+        stop_group(process)
         fail("بلغ البناءُ المهلةَ الداخليّة (--deadline-minutes) فأُوقف. وما أُنجز منه في سجلّ ninja أعلاه")
-    if result.returncode != 0:
-        fail(f"فشل الأمر (رمز الخروج {result.returncode})")
+    except BaseException:
+        # إلغاءُ المهمّة (SIGINT) لا يصل إلى مجموعةٍ أخرى، فتُوقَف هنا. والمشغِّلُ يرسله إلى عمليّة الخطوة وحدها،
+        # فخطوةُ build في llvm.yml تشغّل السكربتَ بـexec.
+        stop_group(process)
+        raise
+    if code != 0:
+        fail(f"فشل الأمر (رمز الخروج {code})")
+
+
+# مهلةُ ما بعد SIGTERM، ينهي فيها ninja ما أطلقه، ثمّ SIGKILL.
+STOP_GRACE_SECONDS = 30
+
+
+def stop_group(process: subprocess.Popen) -> None:
+    if os.name == "nt":
+        # taskkill /T يتبع الأبناءَ بأرقام آبائهم، فيبلغ المترجماتِ تحت ninja.
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True)
+        process.wait()
+        return
+    # ninja يضع كلَّ أمرٍ يطلقه في مجموعة عمليّاتٍ وحده (subprocess-posix.cc)، فـSIGKILL لمجموعته لا يبلغ المترجمات.
+    # أمّا SIGTERM فيلتقطه ninja، ويرسله إلى مجموعة كلِّ أمرٍ جارٍ، وينتظرها، ثمّ يخرج. وccache يمرّره إلى المترجم
+    # ويحذف ملفّاتِه المؤقّتة.
+    for sig, grace in ((signal.SIGTERM, STOP_GRACE_SECONDS), (signal.SIGKILL, None)):
+        try:
+            os.killpg(process.pid, sig)
+        except ProcessLookupError:
+            pass
+        try:
+            process.wait(timeout=grace)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+
+
+# ── ccache: ما تُرجم يُحفظ بين التشغيلات (actions/cache في llvm.yml)، على المنصّات التي في [ccache].hosts ──
+# لا يغيّر أوامرَ الترجمة: المشغِّلُ وحده يُضاف (ccache_definitions)، ومدخلُه بصمةُ المترجم والأمرِ والملفّاتِ
+# المضمَّنة، فما يأتي منه هو ما يُترجم. ويُقرأ في طلب الدمج ويُكتب، ولا يُقرأ في النشر (--ccache-cold).
+# ورقمُ صيغة المفتاح، يُرفع إن تغيّر ما يُحفظ فلا يُستعاد قديم.
+CCACHE_KEY_VERSION = 1
+
+
+def ccache_enabled(recipe: dict, host: str) -> bool:
+    return host in recipe.get("ccache", {}).get("hosts", [])
+
+
+def ccache_key(recipe: dict, host: str, facts: dict[str, str]) -> str:
+    # المنصّةُ وإصدارُ LLVM وإصدارُ ccache وما ثُبِّت من أدوات المنصّة (Xcode وSDK). وليست فيه بصمةُ الوصفة:
+    # الغايةُ أن يُستعاد بعد تغييرٍ فيها. وترقيةُ LLVM مفتاحٌ جديد، فتُبنى من الصفر.
+    tools = "-".join(f"{key}{value}" for key, value in sorted(facts.items()))
+    return (f"llvm-ccache-v{CCACHE_KEY_VERSION}-{host}-{recipe['llvm']['version']}"
+            f"-ccache{recipe['ccache']['version']}" + (f"-{tools}" if tools else ""))
+
+
+def ccache_definitions(exe: Path) -> list[str]:
+    # المشغِّلُ بمساره المطلق، لا LLVM_CCACHE_BUILD الذي يبحث عن ccache في PATH. ويُمرَّر إلى بناءَي builtins
+    # وruntimes (compiler-rt)، فـllvm_ExternalProject_Add لا يمرّر إلّا البادئاتِ وهذه القائمة
+    # (LLVMExternalProjectUtils.cmake).
+    launcher = exe.as_posix()
+    return [f"-DCMAKE_C_COMPILER_LAUNCHER={launcher}", f"-DCMAKE_CXX_COMPILER_LAUNCHER={launcher}",
+            "-DLLVM_EXTERNAL_PROJECT_PASSTHROUGH=CMAKE_C_COMPILER_LAUNCHER;CMAKE_CXX_COMPILER_LAUNCHER"]
+
+
+def ccache_env(env: dict[str, str], cache_dir: Path, conf: Path, max_size: str) -> dict[str, str]:
+    # إعدادٌ واحدٌ يكتبه السكربت: CCACHE_CONFIGPATH يجعله الملفَّ الوحيدَ الذي يُقرأ. ولا يُورث CCACHE_* من الجهاز،
+    # ويُحذف ccache.conf الذي قد يرجع مع الذاكرة المستعادة، فهو يقبل prefix_command وremote_storage.
+    # - compiler_type: المترجمُ /usr/bin/cc، واسمُه لا يدلّ على clang.
+    # - compiler_check = content: builtins وruntimes يترجمهما clang المبنيُّ لتوّه، وتاريخُه جديدٌ كلَّ تشغيل.
+    # - sloppiness: ما يحتاجه PCH، وهو ما يضعه LLVM نفسُه لـLLVM_CCACHE_BUILD. ولا __DATE__ ولا __TIME__ فيما يُبنى.
+    # - لا base_dir: مجلّدُ العمل ثابت، و__FILE__ في التوكيدات مسارُه المطلق.
+    out = {key: value for key, value in env.items() if not key.upper().startswith("CCACHE_")}
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    (cache_dir / "ccache.conf").unlink(missing_ok=True)
+    lines = [f"cache_dir = {cache_dir}", f"max_size = {max_size}", "compiler_type = clang",
+             "compiler_check = content", "sloppiness = pch_defines,time_macros"]
+    conf.parent.mkdir(parents=True, exist_ok=True)
+    conf.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
+    out["CCACHE_CONFIGPATH"] = str(conf)
+    return out
+
+
+def install_ccache(recipe: dict, dl: Path, work: Path) -> Path:
+    # الملفُّ الجاهز المثبَّت ببصمته، وفيه ccache وحده يُفكّ، ثمّ يُشترط أن يقول إصدارَه.
+    spec = recipe["ccache"]
+    archive = fetch(spec["url"], spec["sha256"], dl)
+    root = archive.name.removesuffix(".tar.gz")
+    exe = work / f"ccache-{spec['version']}" / "ccache"
+    if not exe.is_file():
+        temp = exe.parent.with_name(exe.parent.name + ".partial")
+        if temp.exists():
+            shutil.rmtree(temp)
+        temp.mkdir(parents=True)
+        with tarfile.open(archive, "r:gz") as tar:
+            try:
+                member = tar.getmember(f"{root}/ccache")
+            except KeyError:
+                fail(f"ليس في {archive.name} الملفُّ {root}/ccache")
+            if not member.isfile():
+                fail(f"{root}/ccache في {archive.name} ليس ملفًّا")
+            (temp / "ccache").write_bytes(tar.extractfile(member).read())
+        (temp / "ccache").chmod(0o755)
+        if exe.parent.exists():
+            shutil.rmtree(exe.parent)
+        temp.rename(exe.parent)
+    said = tool_version(str(exe), None)
+    if said != f"ccache version {spec['version']}":
+        fail(f"ccache يقول «{said}»، والمثبَّتُ {spec['version']}")
+    return exe
+
+
+def cache_has_entries(cache_dir: Path) -> bool:
+    return cache_dir.is_dir() and any(p.name != "ccache.conf" for p in cache_dir.iterdir())
+
+
+def ccache_stats(exe: Path, env: dict[str, str]) -> None:
+    # في السجلّ لا في الختم: الإصاباتُ تختلف بين التشغيلات. ولا يُفشل البناءَ شيءٌ هنا.
+    try:
+        subprocess.run([str(exe), "--show-stats", "--verbose"], env=env)
+    except OSError as error:
+        log(f"تعذّر طبعُ إحصاء ccache: {error}")
 
 
 def copy_from_bootstrap(entry: dict, bootstrap: Path, install: Path) -> None:
@@ -365,10 +498,11 @@ def check_bootstrap(entry: dict, bootstrap: Path) -> None:
         fail(f"ليس في حزمة المترجم الرسميّة بعد فكّها: {' '.join(missing)}")
 
 
-def glibc_needed(install: Path) -> str:
-    # أحدثُ إصدارٍ من glibc تطلبه ملفّاتُ ELF في التثبيت: أسماءُ الإصدارات في جداول الرموز.
-    best = (0, 0)
+def glibc_versions(install: Path) -> dict[str, tuple[int, int]]:
+    # أحدثُ إصدارٍ من glibc يطلبه كلُّ ملفّ ELF في التثبيت (المسارُ نسبةً إليه): أسماءُ الإصدارات في جداول الرموز.
+    # والإصدارُ (الثاني، الثالث) بعد «2.»: فـ2.17 هو (17, 0)، و2.3.4 هو (3, 4)، ويُكتب بـglibc_text.
     pattern = re.compile(rb"GLIBC_2\.(\d+)(?:\.(\d+))?\x00")
+    found = {}
     for path in install.rglob("*"):
         if path.is_symlink() or not path.is_file():
             continue
@@ -376,9 +510,20 @@ def glibc_needed(install: Path) -> str:
             if f.read(4) != b"\x7fELF":
                 continue
             data = f.read()
+        best = (0, 0)
         for match in pattern.finditer(data):
             best = max(best, (int(match.group(1)), int(match.group(2) or 0)))
-    return f"2.{best[0]}" + (f".{best[1]}" if best[1] else "")
+        found[path.relative_to(install).as_posix()] = best
+    return found
+
+
+def glibc_text(version: tuple[int, int]) -> str:
+    return f"2.{version[0]}" + (f".{version[1]}" if version[1] else "")
+
+
+def glibc_needed(install: Path) -> str:
+    # أحدثُ إصدارٍ من glibc تطلبه الحزمةُ كلُّها.
+    return glibc_text(max(glibc_versions(install).values(), default=(0, 0)))
 
 
 def version_key(version: str) -> tuple[int, ...]:
@@ -412,9 +557,16 @@ def verify(recipe: dict, entry: dict, install: Path) -> dict[str, str]:
         fail(f"ليس في التثبيت ما تدّعيه الوصفةُ من مكتبات الكاشفات: {' '.join(missing)}")
     facts = {}
     if "glibc_max" in entry:
-        needed = glibc_needed(install)
-        if version_key(needed) > version_key(entry["glibc_max"]):
-            fail(f"الحزمةُ تطلب glibc {needed}، والحدُّ الأدنى المعلَن {entry['glibc_max']} (ق‑٧)")
+        versions = glibc_versions(install)
+        needed = glibc_text(max(versions.values(), default=(0, 0)))
+        limit = version_key(entry["glibc_max"])
+        if version_key(needed) > limit:
+            # ومعها أسماءُ الملفّات التي تتجاوز الحدّ، فيُعرف ما يُصلح بلا بحث.
+            over = sorted(f"{rel} ({glibc_text(v)})" for rel, v in versions.items()
+                          if version_key(glibc_text(v)) > limit)
+            more = f"، و{len(over) - 20} غيرُها" if len(over) > 20 else ""
+            fail(f"الحزمةُ تطلب glibc {needed}، والحدُّ الأدنى المعلَن {entry['glibc_max']} (ق‑٧). "
+                 f"وما يتجاوزه: {'، '.join(over[:20])}{more}")
         facts["glibc_needed"] = needed
     log("الناتجُ يطابق الوصفة")
     return facts
@@ -511,6 +663,25 @@ def run_quiet(command: list[str]) -> None:
         fail(f"فشل الأمر (رمز الخروج {result.returncode})")
 
 
+# مفتاحٌ يطفئ مجلّدًا من مجلّدات الأدوات (create_subdirectory_options في AddLLVM.cmake). وCMake يقبل -D لأيّ اسم،
+# فمفتاحٌ أخطأ اسمُه أو حُذف مجلّدُه في إصدارٍ تالٍ يُتجاهل بلا رسالة، ويُبنى ما أُريد ألّا يُبنى.
+# ونوعُه إن كُتب (-DX_TOOL_Y_BUILD:BOOL=OFF) لا يُخفيه: CMake يسجّله BOOL وإن لم يعلنه المشروع، فيُسأل عنه أيضًا.
+TOOL_TOGGLE = re.compile(r"^-D([A-Z0-9_]+_TOOL_[A-Z0-9_]+_BUILD)(:[A-Z]+)?=")
+
+
+def undeclared_toggles(cache: Path, definitions: list[str]) -> list[str]:
+    # ما أعلنه المشروعُ خيارًا نوعُه BOOL في CMakeCache.txt، وما مرّ بـ-D وحده نوعُه UNINITIALIZED.
+    wanted = {match[1] for match in map(TOOL_TOGGLE.match, definitions) if match}
+    typed = {match[1] for match in map(TOOL_TOGGLE.match, definitions) if match and match[2]}
+    types = {}
+    for line in cache.read_text(encoding="utf-8", errors="replace").splitlines():
+        match = re.match(r"^([A-Za-z0-9_]+):([A-Z]+)=", line)
+        if match:
+            types[match[1]] = match[2]
+    # والمكتوبُ بنوعه BOOL في الذاكرة أيًّا كان، فلا يُعرف منها أأعلنه المشروعُ أم لا: يُرفض.
+    return sorted(key for key in wanted if key in typed or types.get(key) != "BOOL")
+
+
 def check_source(recipe: dict, work: Path) -> None:
     # فحصُ المصدر قبل ساعات البناء على الأجهزة الستّة: يُفكّ ما يُفكّ لكلّ منصّة بالمرشِّح نفسه، ثمّ يُضبط
     # llvm/ بمترجم النظام (وruntimes/ وحده حيث تُبنى مكتباتُ التشغيل، فهي تُضبط وقتَ البناء)، ثمّ يُسأل ninja
@@ -538,8 +709,12 @@ def check_source(recipe: dict, work: Path) -> None:
         build = work / f"build-{host}"
         if build.exists():
             shutil.rmtree(build)
+        definitions = source_check_definitions(recipe, entry)
         run_quiet([cmake_exe, "-G", "Ninja", "-S", str(src / "llvm"), "-B", str(build),
-                   f"-DCMAKE_MAKE_PROGRAM={Path(ninja_exe).as_posix()}", *source_check_definitions(recipe, entry)])
+                   f"-DCMAKE_MAKE_PROGRAM={Path(ninja_exe).as_posix()}", *definitions])
+        unknown = undeclared_toggles(build / "CMakeCache.txt", definitions)
+        if unknown:
+            fail(f"مفاتيحُ في وصفة {host} لا يعلنها CMake خيارًا، فلا تطفئ شيئًا: {'، '.join(unknown)}")
         run_quiet([ninja_exe, "-C", str(build), "-n", "all"])
         run_quiet([ninja_exe, "-C", str(build), "-n", "install"])
         if values["LLVM_ENABLE_RUNTIMES"]:
@@ -572,7 +747,14 @@ def main() -> None:
     parser.add_argument("--package", type=Path, help="يحزم التثبيتَ في هذا المجلّد بعد التحقّق")
     parser.add_argument("--deadline-minutes", type=float, default=0,
                         help="مهلةٌ داخليّة من بدء السكربت، يُوقَف عندها البناءُ برسالة (الافتراضيّ: بلا مهلة)")
+    parser.add_argument("--ccache", type=Path, help="يترجم بـccache وذاكرتُه هذا المجلّد (للمنصّات التي في [ccache])")
+    parser.add_argument("--ccache-cold", action="store_true",
+                        help="مع --ccache: يرفض ذاكرةً فيها شيء، فيُبنى من الصفر ويُكتب فيها (للنشر)")
+    parser.add_argument("--ccache-key", action="store_true",
+                        help="يطبع مفتاحَ ذاكرة ccache للمنصّة، أو لا شيء إن لم تكن في [ccache]، ولا يبني")
     args = parser.parse_args()
+    if args.ccache_cold and args.ccache is None:
+        parser.error("--ccache-cold مع --ccache وحده")
     deadline = time.monotonic() + 60 * args.deadline_minutes if args.deadline_minutes > 0 else None
 
     recipe, raw = load_recipe()
@@ -593,6 +775,13 @@ def main() -> None:
     src_name = archive_root(recipe["llvm"]["source_url"].rsplit("/", 1)[1])
     boot_name = archive_root(entry["bootstrap_url"].rsplit("/", 1)[1]) if "bootstrap_url" in entry else None
 
+    if args.ccache is not None and not ccache_enabled(recipe, args.host):
+        fail(f"--ccache لـ{args.host}، وليست في [ccache].hosts في الوصفة")
+    if args.ccache_key:
+        if ccache_enabled(recipe, args.host):
+            print(ccache_key(recipe, args.host, toolchain_environment(args.host, entry)[1]))
+        return
+
     if args.dry_run:
         bootstrap = work / boot_name if boot_name else None
         for line in ["cmake", "-G", "Ninja", "-S", str(work / f"src-{version}" / src_name / "llvm"),
@@ -604,12 +793,7 @@ def main() -> None:
     if install.exists() and not args.force:
         fail(f"التثبيتُ موجود: {install}. أضف --force لإعادة بنائه")
 
-    if args.host.startswith("windows-"):
-        env, facts = msvc_environment(entry)
-    elif args.host.startswith("macos-"):
-        env, facts = xcode_environment(entry)
-    else:
-        env, facts = dict(os.environ), {}
+    env, facts = toolchain_environment(args.host, entry)
 
     # قبل التنزيل والفكّ: لا معنى لساعةٍ من التحضير إن لم يكن cmake وninja في PATH.
     # وكلاهما من PATH قبل vcvarsall: ninja المثبَّت في llvm.yml وcmake الذي في صورة الجهاز، لا ما يقدّمه
@@ -622,6 +806,18 @@ def main() -> None:
         fail(f"ليس في PATH: {' '.join(missing)}")
     facts.update(cmake=tool_version(cmake_exe, env), ninja=tool_version(ninja_exe, env))
 
+    # وccache قبل تنزيل المصدر أيضًا. والذاكرةُ المستعادة تُعرف قبل أن يكتب فيها شيء.
+    ccache_exe, launcher = None, []
+    if args.ccache is not None:
+        cache_dir = args.ccache.expanduser().resolve()
+        restored = cache_has_entries(cache_dir)
+        if args.ccache_cold and restored:
+            fail(f"--ccache-cold وفي {cache_dir} ذاكرةٌ: بناءُ النشر لا يقرأ ما تُرجم في غيره")
+        ccache_exe = install_ccache(recipe, dl, work)
+        env = ccache_env(env, cache_dir, work / "ccache.conf", recipe["ccache"]["max_size"])
+        launcher = ccache_definitions(ccache_exe)
+        facts.update(ccache=recipe["ccache"]["version"], ccache_cache="restored" if restored else "empty")
+
     source = fetch(recipe["llvm"]["source_url"], recipe["llvm"]["source_sha256"], dl)
     src = extract(source, work / f"src-{version}", keep_source(projects))
     bootstrap = None
@@ -633,12 +829,19 @@ def main() -> None:
     run([cmake_exe, "-G", "Ninja", "-S", str(src / "llvm"), "-B", str(build),
          f"-DCMAKE_MAKE_PROGRAM={Path(ninja_exe).as_posix()}",
          f"-DCMAKE_INSTALL_PREFIX={install.as_posix()}",
-         *cmake_definitions(recipe, entry, bootstrap)], env)
+         *cmake_definitions(recipe, entry, bootstrap), *launcher], env)
     jobs = ["-j", str(args.jobs)] if args.jobs > 0 else []
-    run([ninja_exe, "-C", str(build), *jobs], env, deadline)
-    if install.exists():
-        shutil.rmtree(install)
-    run([ninja_exe, "-C", str(build), "install"], env, deadline)
+    if ccache_exe is not None:
+        run([str(ccache_exe), "--zero-stats"], env)
+    try:
+        run([ninja_exe, "-C", str(build), *jobs], env, deadline)
+        if install.exists():
+            shutil.rmtree(install)
+        run([ninja_exe, "-C", str(build), "install"], env, deadline)
+    finally:
+        # وبعد المهلة أو الفشل أيضًا، فيُعرف ما أصاب منه.
+        if ccache_exe is not None:
+            ccache_stats(ccache_exe, env)
     if bootstrap is not None:
         copy_from_bootstrap(entry, bootstrap, install)
 

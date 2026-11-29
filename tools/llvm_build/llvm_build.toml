@@ -53,6 +53,10 @@ LLVM_ENABLE_Z3_SOLVER = "OFF"
 LLVM_ENABLE_LIBPFM = "OFF"
 LLVM_ENABLE_PLUGINS = "OFF"
 LLVM_ENABLE_LTO = "OFF"
+# أداةُ قياس أداء التعليمات، لا يحتاجها المترجم. وعلى لينكس تطلب glibc 2.35، فوق الحدّ الأدنى في ق‑٧:
+# تستعمل __rseq_size و__rseq_offset متى وجدت sys/rseq.h (lib/BenchmarkRunner.cpp)، وهما من glibc 2.35.
+# وكذلك هي في الحزمتين الرسميّتين للينكس (bin/llvm-exegesis وحده فيهما يطلب 2.35). فلا تُبنى ولا تُوزَّع.
+LLVM_TOOL_LLVM_EXEGESIS_BUILD = "OFF"
 # ذاكرةُ أجهزة التكامل المستمرّ محدودة (٧ غيغابايت على macOS ARM)، وربطُ الأدوات الساكنة يستهلكها.
 LLVM_PARALLEL_LINK_JOBS = "2"
 
@@ -243,7 +247,7 @@ LLVM_DEFAULT_TARGET_TRIPLE = "arm64-apple-darwin"
 [host.macos-x64]
 xcode_version = "26.6"
 xcode_minimum = "16"
-# ومعها مكتبةُ builtins، فـCOMPILER_RT_BUILD_BUILTINS مفعّل.
+# ومعها مكتبةُ builtins، يبنيها مشروعُ builtins الذي يضيفه llvm/runtimes متى كان compiler-rt في LLVM_ENABLE_RUNTIMES.
 sanitizer_runtimes = [
     "lib/clang/23/lib/darwin/libclang_rt.asan_osx_dynamic.dylib",
     "lib/clang/23/lib/darwin/libclang_rt.osx.a",
@@ -257,10 +261,37 @@ LLVM_DEFAULT_TARGET_TRIPLE = "x86_64-apple-darwin"
 LLVM_ENABLE_PROJECTS = "clang;clang-tools-extra;lld"
 # clangd لا يُوزَّع على المنصّات الأخرى، وبناؤه يطيل الوقتَ على جهاز Intel.
 CLANG_ENABLE_CLANGD = "OFF"
+# ولا تُبنى من clang/tools إلّا driver (clang) وclang-format وextra (clang-tidy)، وهي ما في copy_from_bootstrap
+# على المنصّات الأخرى. والباقي لا يُوزَّع هناك، وفيه libclang وlibclang-cpp، وكلٌّ منهما يربط Clang كلَّه.
+# وأدواتُ clang-tools-extra الأخرى لا مفتاحَ لها فتُبنى. وفحصُ المصدر يرفض مفتاحًا لا يعلنه CMake خيارًا.
+CLANG_TOOL_CLANG_CHECK_BUILD = "OFF"
+CLANG_TOOL_CLANG_DIFF_BUILD = "OFF"
+CLANG_TOOL_CLANG_EXTDEF_MAPPING_BUILD = "OFF"
+CLANG_TOOL_CLANG_FUZZER_BUILD = "OFF"
+CLANG_TOOL_CLANG_IMPORT_TEST_BUILD = "OFF"
+CLANG_TOOL_CLANG_INSTALLAPI_BUILD = "OFF"
+CLANG_TOOL_CLANG_LINKER_WRAPPER_BUILD = "OFF"
+CLANG_TOOL_CLANG_NVLINK_WRAPPER_BUILD = "OFF"
+CLANG_TOOL_CLANG_OFFLOAD_BUNDLER_BUILD = "OFF"
+CLANG_TOOL_CLANG_REFACTOR_BUILD = "OFF"
+CLANG_TOOL_CLANG_REPL_BUILD = "OFF"
+CLANG_TOOL_CLANG_SCAN_DEPS_BUILD = "OFF"
+CLANG_TOOL_CLANG_SHLIB_BUILD = "OFF"
+CLANG_TOOL_CLANG_SSAF_ANALYZER_BUILD = "OFF"
+CLANG_TOOL_CLANG_SSAF_FORMAT_BUILD = "OFF"
+CLANG_TOOL_CLANG_SSAF_LINKER_BUILD = "OFF"
+CLANG_TOOL_CLANG_SYCL_LINKER_BUILD = "OFF"
+CLANG_TOOL_DIAGTOOL_BUILD = "OFF"
+CLANG_TOOL_LIBCLANG_BUILD = "OFF"
+CLANG_TOOL_OFFLOAD_ARCH_BUILD = "OFF"
+CLANG_TOOL_SCAN_BUILD_BUILD = "OFF"
+CLANG_TOOL_SCAN_BUILD_PY_BUILD = "OFF"
+CLANG_TOOL_SCAN_VIEW_BUILD = "OFF"
 # compiler-rt لـASan وحده (ق‑٧ §٥)، لأنّ Clang هنا من المصدر، ومكتباتُ الكاشفات في حزمة ARM الرسميّة لـarm64 وحدها.
 # وubsan وlsan تُبنيان معه دائمًا. ولا iOS ولا Catalyst: لا يحتاجهما المضيف، وكانا يضاعفان البناء.
+# ولا COMPILER_RT_BUILD_BUILTINS: يمرّره llvm/runtimes إلى ضبط runtimes فيغلب OFF الذي يضعه هو هناك،
+# فتُبنى builtins مرّتين (التشغيل 46167552081).
 LLVM_ENABLE_RUNTIMES = "compiler-rt"
-COMPILER_RT_BUILD_BUILTINS = "ON"
 COMPILER_RT_BUILD_SANITIZERS = "ON"
 COMPILER_RT_SANITIZERS_TO_BUILD = "asan"
 COMPILER_RT_BUILD_PROFILE = "ON"
@@ -278,6 +309,19 @@ COMPILER_RT_ENABLE_XROS = "OFF"
 COMPILER_RT_ENABLE_MACCATALYST = "OFF"
 DARWIN_osx_ARCHS = "x86_64"
 SANITIZER_MIN_OSX_VERSION = "13.0"
+
+# ── ccache ──
+# ما تُرجم يُحفظ بين التشغيلات (actions/cache في llvm.yml)، فلا يُترجم كلُّه ثانيةً بعد تغييرٍ صغيرٍ في الوصفة.
+# على macOS بمعالج Intel وحده: يبني Clang من المصدر في ساعتين، والمنصّاتُ الأخرى في أقلَّ من نصف ساعة.
+# الملفُّ الجاهز لـmacOS عامٌّ للمعالجين (x86_64 وarm64)، ولا يحتاج إلّا مكتباتِ النظام.
+# وهو في بصمة الوصفة، فترقيتُه تعيد بناءَ المنصّات الستّ. وبناءُ النشر لا يقرأ الذاكرة (build_llvm.py --ccache-cold).
+[ccache]
+version = "4.14.3"
+url = "https://github.com/ccache/ccache/releases/download/v4.14.3/ccache-4.14.3-darwin.tar.gz"
+sha256 = "764dd2a8100ff83e6bbd7b9a1e2016cc401be34bee8a70ea99698186622c34d5"
+hosts = ["macos-x64"]
+# تتّسع لبناءٍ كامل، وإلّا حذف ccache ما ترجمه في البناء نفسه. ويُضبط بعد أوّل قياس.
+max_size = "6G"
 
 # ── الحزمُ المنشورة ──
 # بصمةُ كلّ حزمةٍ في إصدار llvm-<الإصدار> من هذا المستودع، يتحقّق منها fetch_llvm.py قبل الفكّ.

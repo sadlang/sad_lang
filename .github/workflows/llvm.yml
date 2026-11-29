@@ -133,6 +133,7 @@ jobs:
           for host in r["host"].values():
               if "bootstrap_url" in host:
                   print(host["bootstrap_url"])
+          print(r["ccache"]["url"])
           EOF
           while read -r url; do
             echo "$url"
@@ -177,6 +178,10 @@ jobs:
     runs-on: ${{ matrix.runner }}
     # حدُّ المهمّة في GitHub ستُّ ساعات، ويُترك هامشٌ للحزم والرفع.
     timeout-minutes: 350
+    # actions: write لحذف ذاكرة ccache القديمة بعد حفظ الأحدث (ccache prune).
+    permissions:
+      contents: read
+      actions: write
     defaults:
       run:
         shell: bash
@@ -224,12 +229,89 @@ jobs:
       # المسارُ في متغيّر بيئة، لا في نصّ الأمر: فلا تفسّر bash ما فيه. وتقدّمُ ninja بالزمن في السجلّ،
       # والمهلةُ الداخليّة لـninja قبل حدّ المهمّة بخمسين دقيقة، للتحقّق والحزم والرفع. فإن طال البناءُ عُرف
       # ما أُنجز منه، وبقيت خطوةُ disk.
+      # ذاكرةُ ccache للمنصّات التي في [ccache] من الوصفة (macOS بمعالج Intel)، والمفتاحُ فارغٌ لغيرها.
+      # والمفتاحُ بلا بصمة الوصفة، فتُستعاد بعد تغييرٍ فيها. وما يحفظه طلبُ الدمج لا يقرؤه إلّا هو، ويقرأ ما حفظه main.
+      - name: ccache key
+        id: ccache
+        env:
+          WORK: ${{ steps.work.outputs.dir }}
+          HOST: ${{ matrix.host }}
+        run: |
+          key=$(python tools/llvm_build/build_llvm.py --host "$HOST" --work "$WORK" --ccache-key)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "dir=$RUNNER_TEMP/ccache" >> "$GITHUB_OUTPUT"
+          echo "key=$key"
+          # موجودٌ قبل الحفظ ولو فشل البناءُ قبل أن يبدأ ccache.
+          if [ -n "$key" ]; then mkdir -p "$RUNNER_TEMP/ccache"; fi
+
+      # والنشرُ لا يقرأ الذاكرة: الحزمةُ التي تُنشر تُبنى من الصفر، فلا يدخلها ما تُرجم في طلبٍ لم يُدمج.
+      - name: ccache restore
+        if: steps.ccache.outputs.key != '' && !inputs.publish
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ steps.ccache.outputs.dir }}
+          key: ${{ steps.ccache.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ${{ steps.ccache.outputs.key }}-
+
       - name: build
+        id: build
         env:
           WORK: ${{ steps.work.outputs.dir }}
           HOST: ${{ matrix.host }}
           NINJA_STATUS: "[%f/%t %es] "
-        run: python tools/llvm_build/build_llvm.py --host "$HOST" --work "$WORK" --package dist --deadline-minutes 300
+          CCACHE: ${{ steps.ccache.outputs.key != '' && steps.ccache.outputs.dir || '' }}
+          COLD: ${{ inputs.publish && '--ccache-cold' || '' }}
+        # exec: فالسكربتُ عمليّةُ الخطوة نفسُها، وإليها وحدها يرسل المشغِّلُ SIGINT عند الإلغاء، فيوقف ninja
+        # وما أطلقه قبل حفظ الذاكرة. وبغيره تموت bash وحدها، ويبقى البناءُ يكتب في الذاكرة وهي تُحفظ.
+        run: |
+          exec python tools/llvm_build/build_llvm.py --host "$HOST" --work "$WORK" --package dist --deadline-minutes 300 \
+            ${CCACHE:+--ccache "$CCACHE"} ${CCACHE:+$COLD}
+
+      # ويُحفظ ما تُرجم بعد الفشل والمهلة أيضًا، فلا تضيع ساعاتُ بناءٍ لم يكتمل. ومداخلُ ccache تُكتب إلى ملفٍّ
+      # مؤقّتٍ ثمّ تُنقل، فلا يُحفظ مدخلٌ ناقص. والمفتاحُ فريدٌ لكلّ تشغيل (المفاتيحُ في GitHub لا يُكتب فوقها)،
+      # فيُحذف بعده ما قدم على المرجع نفسه، فلا يبقى لكلّ منصّةٍ في كلّ مرجعٍ إلّا الأحدث من حصّة المستودع.
+      # ولا يُحفظ ما لا مدخلَ فيه (فشلٌ قبل أوّل ترجمة، أو نشرٌ فشل مبكّرًا): فهو الأحدث، فتستعيده التشغيلاتُ
+      # التالية بدل ما قبله، وتحذف خطوةُ prune ما قبله. وما يُستثنى ملفّاتُ ccache التي ليست مداخل.
+      - name: ccache filled
+        id: ccache-filled
+        if: always() && steps.ccache.outputs.key != '' && steps.build.outcome != 'skipped'
+        env:
+          DIR: ${{ steps.ccache.outputs.dir }}
+        run: |
+          entry=$(find "$DIR" -path "$DIR/tmp" -prune -o -type f ! -name stats ! -name 'stats.*' ! -name ccache.conf \
+            ! -name CACHEDIR.TAG ! -name '*.lock' ! -name '*.alive' -print -quit 2>/dev/null)
+          if [ -n "$entry" ]; then echo "save=true" >> "$GITHUB_OUTPUT"; else echo "لا مدخلَ في $DIR، فلا يُحفظ"; fi
+
+      - name: ccache save
+        id: ccache-save
+        if: always() && steps.ccache-filled.outputs.save == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ steps.ccache.outputs.dir }}
+          key: ${{ steps.ccache.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # وactions/cache/save ينجح بتحذيرٍ إن لم يُحفظ شيء (خطأُ رفعٍ أو حصّة)، فلا يُحذف شيءٌ ما لم يُرَ المحفوظُ
+      # في القائمة. وتنظيفُ الذاكرة لا يُفشل بناءً نجح، فلا تُتخطّى بفشله خطوةُ رفع الحزمة.
+      - name: ccache prune
+        if: always() && steps.ccache-save.outcome == 'success'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PREFIX: ${{ steps.ccache.outputs.key }}-
+          SAVED: ${{ steps.ccache.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
+          REF: ${{ github.ref }}
+        run: |
+          caches=$(gh cache list --key "$PREFIX" --ref "$REF" --limit 100 --json id,key --jq '.[] | "\(.id) \(.key)"')
+          echo "$caches"
+          if ! printf '%s\n' "$caches" | awk -v saved="$SAVED" '$2 == saved { found = 1 } END { exit !found }'; then
+            echo "::warning::لم يُرَ $SAVED في ذاكرة $REF، فلا يُحذف ما قبله"
+            exit 0
+          fi
+          printf '%s\n' "$caches" | awk -v saved="$SAVED" 'NF && $2 != saved { print $1 }' |
+          while read -r id; do
+            gh cache delete "$id"
+          done
 
       # ما بقي من القرص بعد البناء وحجمُ الحزمة، ليُكتبا في ق‑٧ بعد أوّل قياس.
       - name: disk

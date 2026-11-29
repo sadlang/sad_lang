@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import textwrap
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,6 +30,8 @@ import fetch_llvm  # noqa: E402
 import hosts_matrix  # noqa: E402
 
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
+# log الحقيقيّ، قبل أن تستبدله quiet: لما يُقرأ من stdout كلِّه.
+REAL_LOG = build_llvm.log
 
 
 def quiet():
@@ -216,6 +219,39 @@ class Recipe(unittest.TestCase):
                 keys = [d.split("=", 1)[0] for d in out]
                 self.assertEqual(len(keys), len(set(keys)))
 
+    def test_glibc_hosts_skip_exegesis(self) -> None:
+        # llvm-exegesis المبنيّةُ على Ubuntu 22.04 تطلب glibc 2.35، فوق glibc_max، فرفض verify الحزمةَ بعد ساعات
+        # البناء على لينكس كلّها (التشغيل 46167552081). فمن حذف التعريفَ أو أعاده منصّةٌ عرف هنا لا هناك.
+        for host, entry in self.recipe["host"].items():
+            if "glibc_max" in entry:
+                with self.subTest(host=host):
+                    self.assertIn("-DLLVM_TOOL_LLVM_EXEGESIS_BUILD=OFF",
+                                  build_llvm.cmake_definitions(self.recipe, entry, Path("/b")))
+
+    def test_macos_x64_builds_only_shipped_clang_tools(self) -> None:
+        # من clang/tools يُبنى على macOS بمعالج Intel ما تنسخه المنصّاتُ الأخرى من الحزمة الرسميّة وحده، وأثقلُ ما
+        # يُطفأ libclang وlibclang-cpp. وكان تشغيلُ 46167552081 قد بلغ ساعتين وربعًا ولم ينتهِ.
+        values = {**self.recipe["cmake"], **self.recipe["host"]["macos-x64"]["cmake"]}
+        off = {k for k, v in values.items() if k.startswith("CLANG_TOOL_") and v == "OFF"}
+        self.assertTrue({"CLANG_TOOL_LIBCLANG_BUILD", "CLANG_TOOL_CLANG_SHLIB_BUILD"} <= off, off)
+        for kept in ("DRIVER", "CLANG_FORMAT", "EXTRA"):
+            self.assertNotIn(f"CLANG_TOOL_{kept}_BUILD", values)
+        # وbuiltins يبنيها مشروعُ builtins وحده: المفتاحُ يمرّ إلى ضبط runtimes فتُبنى مرّتين.
+        self.assertNotIn("COMPILER_RT_BUILD_BUILTINS", values)
+        self.assertIn("lib/clang/23/lib/darwin/libclang_rt.osx.a", self.recipe["host"]["macos-x64"]["sanitizer_runtimes"])
+
+    def test_undeclared_toggles(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "CMakeCache.txt"
+            cache.write_bytes(b"# comment\nA_TOOL_X_BUILD:BOOL=OFF\nA_TOOL_Y_BUILD:UNINITIALIZED=OFF\n"
+                              b"LLVM_ENABLE_LTO:UNINITIALIZED=OFF\n")
+            got = build_llvm.undeclared_toggles(cache, ["-DA_TOOL_X_BUILD=OFF", "-DA_TOOL_Y_BUILD=OFF",
+                                                        "-DA_TOOL_Z_BUILD=OFF", "-DLLVM_ENABLE_LTO=OFF",
+                                                        "-DB_TOOL_W_BUILD=ON", "-DA_TOOL_X_BUILD:BOOL=OFF"])
+        # المعلَنُ يمرّ، وما ليس مفتاحَ أداةٍ لا يُسأل عنه، وما لم يُكتب في الذاكرة أصلًا كغير المعلَن،
+        # ويُسأل عن المفتاح أيًّا كانت قيمتُه. والمكتوبُ بنوعه يُرفض: CMake يسجّله BOOL وإن لم يعلنه المشروع.
+        self.assertEqual(got, ["A_TOOL_X_BUILD", "A_TOOL_Y_BUILD", "A_TOOL_Z_BUILD", "B_TOOL_W_BUILD"])
+
     def test_packages(self) -> None:
         for host, sha in self.recipe.get("package", {}).items():
             self.assertIn(host, build_llvm.HOSTS)
@@ -260,6 +296,9 @@ class Recipe(unittest.TestCase):
                     lines = result.stdout.splitlines()
                     self.assertEqual(lines[:3], ["cmake", "-G", "Ninja"])
                     self.assertTrue(any(line.startswith("-DCMAKE_INSTALL_PREFIX=") for line in lines))
+                    if host.startswith("linux-"):
+                        # كما في test_glibc_hosts_skip_exegesis، لكن في الأمر الذي يُشغَّل فعلًا.
+                        self.assertIn("-DLLVM_TOOL_LLVM_EXEGESIS_BUILD=OFF", lines)
             self.assertEqual(os.listdir(work), [], "--dry-run كتب في مجلّد العمل")
 
 
@@ -743,6 +782,19 @@ class RecipeDigest(unittest.TestCase):
         b = build_llvm.recipe_digest(b"[llvm]\nversion = \"2\"\n\n[package]\n")
         self.assertNotEqual(a, b)
 
+    def test_ccache_in_digest(self) -> None:
+        # ccache يحدّد من أين تأتي الملفّاتُ المترجَمة، فترقيتُه تعيد البناء.
+        a = build_llvm.recipe_digest(b"[ccache]\nversion = \"1\"\n\n[package]\n")
+        b = build_llvm.recipe_digest(b"[ccache]\nversion = \"2\"\n\n[package]\n")
+        self.assertNotEqual(a, b)
+
+    def test_real_ccache_section_in_digest(self) -> None:
+        # والقسمُ في الوصفة نفسِها قبل [package]: فلو نُقل بعده خرج من البصمة بلا رسالة.
+        recipe, raw = build_llvm.load_recipe()
+        url = recipe["ccache"]["url"].encode()
+        self.assertEqual(raw.count(url), 1)
+        self.assertNotEqual(build_llvm.recipe_digest(raw), build_llvm.recipe_digest(raw.replace(url, url + b"x")))
+
 
 class Deadline(unittest.TestCase):
     # المهلةُ الداخليّة توقف الأمرَ برسالة، بدل أن يقتل التكاملُ المستمرّ المهمّة.
@@ -752,6 +804,530 @@ class Deadline(unittest.TestCase):
             build_llvm.run([sys.executable, "-c", "import time; time.sleep(30)"], None,
                            deadline=build_llvm.time.monotonic())
         self.assertIn("--deadline-minutes", err.getvalue())
+
+    # ويُوقَف ما أطلقه الأمرُ معه (المترجماتُ تحت ninja)، فلا يكتب في ذاكرة ccache وهي تُحفظ. والشاهدُ أنبوبٌ
+    # يرثه الأمرُ وأبناؤه stdout: لا تنتهي قراءتُه ما بقي أحدُهم حيًّا، فلا تُنتظر ثوانٍ ثابتة. وكلُّ حفيدٍ يكتب
+    # رقمَه أوّلًا: فإن لم يُكتب فقد أُوقف قبل أن يولد، ولا ينجح الاختبارُ بلا حفيد.
+    GRANDCHILD = "import os, time; print('pid', os.getpid(), flush=True); time.sleep(20)"
+
+    def watch(self, call) -> str:
+        r, w = os.pipe()
+        sys.stdout.flush()
+        saved = os.dup(1)
+        os.dup2(w, 1)
+        os.close(w)
+        try:
+            call()
+        finally:
+            os.dup2(saved, 1)
+            os.close(saved)
+        chunks = []
+        reader = threading.Thread(target=lambda: chunks.extend(iter(lambda: os.read(r, 4096), b"")), daemon=True)
+        reader.start()
+        reader.join(10)
+        out = b"".join(chunks).decode()
+        if reader.is_alive():
+            # بقي حيًّا: يُقتل هنا فلا يبقى بعد الاختبار، ثمّ يفشل.
+            for pid in re.findall(r"pid (\d+)", out):
+                with contextlib.suppress(OSError):
+                    os.kill(int(pid), getattr(build_llvm.signal, "SIGKILL", build_llvm.signal.SIGTERM))
+            reader.join(10)
+            self.fail(f"بقي ما أطلقه الأمرُ حيًّا بعد إيقافه: {out!r}")
+        os.close(r)
+        self.assertIn("pid ", out, "لم يولد الحفيدُ قبل الإيقاف، فلم يُختبر شيء")
+        return out
+
+    def expire(self, parent: str, grace: float = 2) -> None:
+        # المهلةُ ثانية (أقلُّ ما يقبله run)، ومهلةُ SIGTERM قصيرة: فإن لم يُجب أحدٌ لم يُنتظر ثلاثون ثانية.
+        stack, err = quiet()
+        stack.enter_context(mock.patch.object(build_llvm, "STOP_GRACE_SECONDS", grace))
+        with stack, self.assertRaises(SystemExit):
+            build_llvm.run([sys.executable, "-c", parent], None, deadline=build_llvm.time.monotonic())
+        self.assertIn("--deadline-minutes", err.getvalue())
+
+    def test_deadline_stops_children(self) -> None:
+        # حفيدٌ في مجموعة أبيه.
+        parent = (f"import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', {self.GRANDCHILD!r}]); "
+                  "time.sleep(20)")
+        self.watch(lambda: self.expire(parent))
+
+    @unittest.skipIf(os.name == "nt", "مجموعاتُ العمليّات وSIGTERM في POSIX، وعلى Windows يتبع taskkill /T الأبناء")
+    def test_deadline_reaches_ninja_commands(self) -> None:
+        # ninja يضع كلَّ أمرٍ في مجموعةٍ وحده، فلا يبلغه SIGKILL لمجموعة ninja. ويلتقط SIGTERM فيرسله إلى
+        # مجموعة كلِّ أمرٍ وينتظرها ثمّ يخرج: فيُرسَل SIGTERM أوّلًا، ويُمهَل حتّى يكتب أنّه انتهى.
+        parent = (
+            "import os, signal, subprocess, sys, time\n"
+            f"child = subprocess.Popen([sys.executable, '-c', {self.GRANDCHILD!r}], start_new_session=True)\n"
+            "def stop(*_):\n"
+            "    os.killpg(child.pid, signal.SIGTERM)\n"
+            "    child.wait()\n"
+            "    time.sleep(0.2)\n"
+            "    print('stopped', flush=True)\n"
+            "    sys.exit(0)\n"
+            "signal.signal(signal.SIGTERM, stop)\n"
+            "time.sleep(20)\n")
+        self.assertIn("stopped", self.watch(lambda: self.expire(parent)))
+
+    @unittest.skipIf(os.name == "nt", "SIGTERM ثمّ SIGKILL في POSIX وحده")
+    def test_deadline_kills_what_ignores_sigterm(self) -> None:
+        # وما لم يخرج بعد مهلة SIGTERM يُقتل بـSIGKILL، ولا يُنتظر إلى أن ينتهي وحده.
+        parent = (f"import signal, subprocess, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                  f"subprocess.Popen([sys.executable, '-c', {self.GRANDCHILD!r}]); time.sleep(20)")
+        started = build_llvm.time.monotonic()
+        self.watch(lambda: self.expire(parent, grace=0.3))
+        self.assertLess(build_llvm.time.monotonic() - started, 8)
+
+    def test_interrupt_stops_group(self) -> None:
+        # وإلغاءُ المهمّة يبلغ السكربتَ وحده (KeyboardInterrupt في wait): فيُوقف المجموعةَ، ثمّ يُرفع كما هو.
+        # والانتظارُ الأوّل يُقاطَع بعد ثانيةٍ يولد فيها الحفيد.
+        waits = []
+
+        class Interrupted(subprocess.Popen):
+            def wait(self, timeout=None):
+                waits.append(timeout)
+                if len(waits) == 1:
+                    build_llvm.time.sleep(1)
+                    raise KeyboardInterrupt
+                return super().wait(timeout)
+
+        parent = (f"import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', {self.GRANDCHILD!r}]); "
+                  "time.sleep(20)")
+
+        def call() -> None:
+            stack, _ = quiet()
+            stack.enter_context(mock.patch.object(build_llvm, "STOP_GRACE_SECONDS", 2))
+            stack.enter_context(mock.patch.object(build_llvm.subprocess, "Popen", Interrupted))
+            with stack, self.assertRaises(KeyboardInterrupt):
+                build_llvm.run([sys.executable, "-c", parent], None)
+
+        self.watch(call)
+
+
+class Ccache(Temp):
+    # ccache على المنصّات التي في [ccache]: التثبيتُ والإعدادُ والمفتاح. وما يفعله main في Main.
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.recipe, _ = build_llvm.load_recipe()
+
+    def test_recipe(self) -> None:
+        spec = self.recipe["ccache"]
+        self.assertIn("macos-x64", spec["hosts"])
+        self.assertLessEqual(set(spec["hosts"]), set(build_llvm.HOSTS))
+        self.assertRegex(spec["sha256"], SHA256)
+        self.assertTrue(spec["url"].startswith(
+            f"https://github.com/ccache/ccache/releases/download/v{spec['version']}/ccache-{spec['version']}-"), spec["url"])
+        self.assertTrue(spec["url"].endswith(".tar.gz"))
+        self.assertRegex(spec["max_size"], r"^[0-9]+G$")
+
+    def test_definitions_add_launcher_only(self) -> None:
+        # المشغِّلُ بمساره، ويُمرَّر إلى بناءَي builtins وruntimes. ولا LLVM_CCACHE_BUILD الذي يبحث في PATH.
+        self.assertEqual(build_llvm.ccache_definitions(Path("/w/ccache-1/ccache")), [
+            "-DCMAKE_C_COMPILER_LAUNCHER=/w/ccache-1/ccache",
+            "-DCMAKE_CXX_COMPILER_LAUNCHER=/w/ccache-1/ccache",
+            "-DLLVM_EXTERNAL_PROJECT_PASSTHROUGH=CMAKE_C_COMPILER_LAUNCHER;CMAKE_CXX_COMPILER_LAUNCHER",
+        ])
+
+    def test_env(self) -> None:
+        # لا يُورث CCACHE_* من الجهاز، ويُحذف ccache.conf الذي رجع مع الذاكرة، والإعدادُ وحده ما كتبه السكربت.
+        cache = self.tmp / "cache"
+        cache.mkdir()
+        (cache / "ccache.conf").write_bytes(b"prefix_command = /tmp/evil\n")
+        (cache / "0").mkdir()
+        conf = self.tmp / "ccache.conf"
+        env = build_llvm.ccache_env({"PATH": "/bin", "CCACHE_DISABLE": "1", "CCACHE_RECACHE": "1",
+                                     "ccache_prefix": "x", "CCACHE_CONFIGPATH": "/evil"}, cache, conf, "6G")
+        self.assertEqual(env, {"PATH": "/bin", "CCACHE_CONFIGPATH": str(conf)})
+        self.assertFalse((cache / "ccache.conf").exists())
+        self.assertTrue((cache / "0").is_dir(), "حُذف من الذاكرة غيرُ ccache.conf")
+        self.assertEqual(conf.read_bytes().decode("utf-8").splitlines(), [
+            f"cache_dir = {cache}", "max_size = 6G", "compiler_type = clang", "compiler_check = content",
+            "sloppiness = pch_defines,time_macros"])
+        # ومجلّدُ ذاكرةٍ لم يُستعد يُنشأ.
+        build_llvm.ccache_env({}, self.tmp / "new", conf, "6G")
+        self.assertTrue((self.tmp / "new").is_dir())
+
+    def test_key(self) -> None:
+        facts = {"xcode": "26.6", "xcode_build": "17F1", "macos_sdk": "26.5"}
+        key = build_llvm.ccache_key(self.recipe, "macos-x64", facts)
+        version, ccache = self.recipe["llvm"]["version"], self.recipe["ccache"]["version"]
+        self.assertEqual(key, f"llvm-ccache-v1-macos-x64-{version}-ccache{ccache}-macos_sdk26.5-xcode26.6-xcode_build17F1")
+        # يتغيّر بإصدار LLVM وإصدار ccache وأدوات المنصّة، ولا يتغيّر بالوصفة غيرِها.
+        other = {
+            "llvm": {**self.recipe, "llvm": {**self.recipe["llvm"], "version": "99.1.0"}},
+            "ccache": {**self.recipe, "ccache": {**self.recipe["ccache"], "version": "9.9"}},
+        }
+        for name, recipe in other.items():
+            with self.subTest(changed=name):
+                self.assertNotEqual(build_llvm.ccache_key(recipe, "macos-x64", facts), key)
+        self.assertNotEqual(build_llvm.ccache_key(self.recipe, "macos-x64", {**facts, "xcode_build": "17G1"}), key)
+        same = {**self.recipe, "cmake": {**self.recipe["cmake"], "LLVM_ENABLE_LTO": "ON"}, "package": {"x": "y"}}
+        self.assertEqual(build_llvm.ccache_key(same, "macos-x64", facts), key)
+
+    def make_archive(self, members: dict[str, bytes]) -> Path:
+        archive = self.tmp / "dl" / "ccache-9.9-darwin.tar.gz"
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(archive, "w:gz") as tar:
+            for name, data in members.items():
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+        return archive
+
+    def install(self, archive: Path, said: str = "ccache version 9.9") -> Path:
+        recipe = {"ccache": {"version": "9.9", "url": f"https://x/{archive.name}", "sha256": "0" * 64}}
+        self.stack.enter_context(mock.patch.object(build_llvm, "fetch", return_value=archive))
+        self.stack.enter_context(mock.patch.object(build_llvm, "tool_version", return_value=said))
+        return build_llvm.install_ccache(recipe, archive.parent, self.tmp / "work")
+
+    def test_install_extracts_ccache_only(self) -> None:
+        archive = self.make_archive({"ccache-9.9-darwin/ccache": b"bin", "ccache-9.9-darwin/install.sh": b"rm -rf /"})
+        exe = self.install(archive)
+        self.assertEqual(exe, self.tmp / "work" / "ccache-9.9" / "ccache")
+        self.assertEqual(exe.read_bytes(), b"bin")
+        self.assertEqual(sorted(p.name for p in exe.parent.iterdir()), ["ccache"])
+        if os.name != "nt":
+            self.assertTrue(os.access(exe, os.X_OK))
+        self.assertFalse((self.tmp / "work" / "ccache-9.9.partial").exists())
+
+    def test_install_checks_version(self) -> None:
+        archive = self.make_archive({"ccache-9.9-darwin/ccache": b"bin"})
+        self.fails(self.install, archive, "ccache version 9.8", want="ccache version 9.8")
+
+    def test_install_needs_member(self) -> None:
+        archive = self.make_archive({"ccache-9.9-darwin/README.md": b"x"})
+        self.fails(self.install, archive, want="ccache-9.9-darwin/ccache")
+
+
+WORKFLOW = HERE.parent.parent / ".github" / "workflows" / "llvm.yml"
+
+
+def mini_yaml(text: str):
+    # قارئٌ لما في llvm.yml وحده: خرائطُ وقوائمُ خرائط بالإزاحة، وقيمٌ نصّيّة، وكتلُ «|». فـPyYAML ليس في Python
+    # الذي يشغّل هذه الاختبارات في preflight، ولا تُضاف تبعيّة. وما لا يفهمه يبقى نصًّا.
+    lines = text.split("\n")
+    pos = 0
+
+    def indent(line: str) -> int:
+        return len(line) - len(line.lstrip(" "))
+
+    def skip() -> None:
+        nonlocal pos
+        while pos < len(lines) and (not lines[pos].strip() or lines[pos].lstrip().startswith("#")):
+            pos += 1
+
+    def scalar(s: str) -> str:
+        s = s.strip()
+        return s[1:-1] if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'" else s
+
+    def block(at: int):
+        nonlocal pos
+        skip()
+        if lines[pos].lstrip().startswith("- "):
+            items = []
+            while True:
+                skip()
+                if pos >= len(lines) or indent(lines[pos]) != at or not lines[pos].lstrip().startswith("- "):
+                    return items
+                lines[pos] = " " * (at + 2) + lines[pos].lstrip()[2:]
+                items.append(block(at + 2))
+        out = {}
+        while True:
+            skip()
+            if pos >= len(lines) or indent(lines[pos]) != at or lines[pos].lstrip().startswith("- "):
+                return out
+            key, _, rest = lines[pos].strip().partition(":")
+            rest = rest.strip()
+            pos += 1
+            if rest == "|":
+                body = []
+                while pos < len(lines) and (not lines[pos].strip() or indent(lines[pos]) > at):
+                    body.append(lines[pos])
+                    pos += 1
+                out[key] = textwrap.dedent("\n".join(body)).strip("\n") + "\n"
+            elif rest:
+                out[key] = scalar(rest)
+            else:
+                skip()
+                deeper = pos < len(lines) and indent(lines[pos]) > at
+                out[key] = block(indent(lines[pos])) if deeper else None
+
+    return block(0)
+
+
+GH_TOKEN = re.compile(r"\s*(?:('(?:[^']|'')*')|(&&|\|\||==|!=|!|\(|\))|([A-Za-z_][\w.\-]*))\s*")
+
+
+def gh_eval(expr: str, ctx: dict):
+    # مقيِّمٌ لما في شروط llvm.yml من تعابير GitHub: && و|| يعيدان أحدَ الطرفين، و! و== و!= (النصوصُ بلا حالة
+    # الأحرف)، والدوالُّ always وsuccess وfailure. واسمٌ ليس في ctx خطأ، فلا يمرّ شرطٌ جديدٌ بلا حالةٍ تقيّمه.
+    tokens, at, expr = [], 0, expr.strip()
+    while at < len(expr):
+        match = GH_TOKEN.match(expr, at)
+        if not match or match.end() == at:
+            raise ValueError(f"لا يُفهم: {expr[at:]!r}")
+        tokens.append(("str", match[1][1:-1].replace("''", "'")) if match[1] else
+                      ("op", match[2]) if match[2] else ("id", match[3]))
+        at = match.end()
+    truthy = lambda v: v not in (False, None, "", 0)
+    equal = lambda a, b: a.lower() == b.lower() if isinstance(a, str) and isinstance(b, str) else a == b
+    i = 0
+
+    def peek():
+        return tokens[i] if i < len(tokens) else (None, None)
+
+    def take():
+        nonlocal i
+        i += 1
+        return tokens[i - 1]
+
+    def either():
+        value = both()
+        while peek() == ("op", "||"):
+            take()
+            right = both()
+            value = value if truthy(value) else right
+        return value
+
+    def both():
+        value = compare()
+        while peek() == ("op", "&&"):
+            take()
+            right = compare()
+            value = right if truthy(value) else value
+        return value
+
+    def compare():
+        value = negate()
+        while peek() in (("op", "=="), ("op", "!=")):
+            op = take()[1]
+            right = negate()
+            value = equal(value, right) == (op == "==")
+        return value
+
+    def negate():
+        if peek() == ("op", "!"):
+            take()
+            return not truthy(negate())
+        return primary()
+
+    def primary():
+        kind, value = take()
+        if (kind, value) == ("op", "("):
+            inner = either()
+            if take() != ("op", ")"):
+                raise ValueError(expr)
+            return inner
+        if kind == "str":
+            return value
+        if peek() == ("op", "("):
+            take()
+            if take() != ("op", ")"):
+                raise ValueError(expr)
+            return {"always": True, "success": ctx["success"], "failure": not ctx["success"]}[value]
+        if value in ("true", "false", "null"):
+            return {"true": True, "false": False, "null": None}[value]
+        return ctx[value]
+
+    result = either()
+    if i != len(tokens):
+        raise ValueError(expr)
+    return result
+
+
+def gh_text(value: str, ctx: dict) -> str:
+    def show(v) -> str:
+        return {True: "true", False: "false", None: ""}[v] if isinstance(v, (bool, type(None))) else str(v)
+    return re.sub(r"\$\{\{(.*?)\}\}", lambda m: show(gh_eval(m[1], ctx)), value)
+
+
+def gh_runs(condition: str | None, ctx: dict) -> bool:
+    # بلا دالّة حالةٍ في الشرط يضيف GitHub قبله success().
+    condition = (condition or "true").strip()
+    if condition.startswith("${{") and condition.endswith("}}"):
+        condition = condition[3:-2]
+    if not re.search(r"\b(always|success|failure|cancelled)\(", condition):
+        condition = f"success() && ({condition})"
+    return gh_eval(condition, ctx) not in (False, None, "", 0)
+
+
+class Workflow(Temp):
+    # خطواتُ ccache في عمل build من llvm.yml، وشرطُ عمل publish: تُقيَّم في كلّ حالة، فيُمسك هنا شرطٌ يقرأ الذاكرةَ
+    # في النشر أو يحفظها بلا مفتاح. وما تفعله bash بها يُشغَّل حقًّا على POSIX، بـpython وgh مستبدَلَين.
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.yml = mini_yaml(WORKFLOW.read_bytes().decode("utf-8"))
+        cls.steps = {s["name"]: s for s in cls.yml["jobs"]["build"]["steps"] if "name" in s}
+
+    def ctx(self, publish: bool, key: str, outcome: str = "success", save: str = "true",
+            saved: str = "success") -> dict:
+        return {"success": outcome != "failure", "inputs.publish": publish, "github.event_name": "workflow_dispatch",
+                "github.ref": "refs/heads/main", "github.run_id": "71", "github.run_attempt": "2",
+                "github.token": "t", "github.repository": "o/r", "matrix.host": "macos-x64",
+                "needs.changes.outputs.full": "true", "steps.work.outputs.dir": "/w",
+                "steps.ccache.outputs.key": key, "steps.ccache.outputs.dir": "/rt/ccache" if key else "",
+                "steps.build.outcome": outcome, "steps.ccache-filled.outputs.save": save,
+                "steps.ccache-save.outcome": saved}
+
+    def cases(self):
+        for publish in (False, True):
+            for key in ("", "K"):
+                for outcome in ("success", "failure", "skipped"):
+                    for save in ("true", ""):
+                        yield self.ctx(publish, key, outcome, save, "success" if save else "skipped")
+
+    def env(self, step: str, ctx: dict) -> dict:
+        return {k: gh_text(v, ctx) for k, v in (self.steps[step].get("env") or {}).items()}
+
+    def test_parsed(self) -> None:
+        # القارئُ قرأ الملفَّ كما هو: فلا تمرّ الاختباراتُ التالية على خطواتٍ لم يجدها.
+        names = [s.get("name") for s in self.yml["jobs"]["build"]["steps"]]
+        order = ["ccache key", "ccache restore", "build", "ccache filled", "ccache save", "ccache prune"]
+        self.assertEqual([n for n in names if n in order], order)
+        self.assertEqual([self.steps[n].get("id") for n in order[:-1]],
+                         ["ccache", None, "build", "ccache-filled", "ccache-save"])
+        self.assertIn("--ccache-key", self.steps["ccache key"]["run"])
+        self.assertEqual(self.steps["ccache restore"]["uses"].split("@")[0], "actions/cache/restore")
+        self.assertEqual(self.steps["ccache save"]["uses"].split("@")[0], "actions/cache/save")
+        self.assertEqual(self.yml["jobs"]["build"]["permissions"], {"contents": "read", "actions": "write"})
+
+    def test_publish_never_reads_cache(self) -> None:
+        # قرارُ المالك: بناءُ النشر لا يقرأ الذاكرة. فلا تُستعاد فيه، ويُعطى --ccache-cold فيرفض ما وجد.
+        publish_if = self.yml["jobs"]["publish"]["if"]
+        for ctx in self.cases():
+            with self.subTest(publish=ctx["inputs.publish"], key=ctx["steps.ccache.outputs.key"]):
+                # والاستعادةُ قبل البناء، فما قبلها نجح.
+                restored = gh_runs(self.steps["ccache restore"].get("if"), {**ctx, "success": True})
+                env = self.env("build", ctx)
+                if gh_runs(publish_if, {**ctx, "success": True}):
+                    self.assertFalse(restored, "النشرُ يستعيد الذاكرة")
+                    self.assertEqual(env["COLD"], "--ccache-cold")
+                if ctx["inputs.publish"]:
+                    self.assertFalse(restored)
+                else:
+                    self.assertEqual(env["COLD"], "")
+                    self.assertEqual(restored, bool(ctx["steps.ccache.outputs.key"]))
+        self.assertFalse(gh_runs(publish_if, {**self.ctx(False, "K"), "success": True}))
+        self.assertTrue(gh_runs(publish_if, {**self.ctx(True, "K"), "success": True}))
+
+    def test_ccache_only_with_key(self) -> None:
+        # ومفتاحٌ فارغٌ (منصّةٌ ليست في [ccache]) لا ccache فيه ولا ذاكرة: لا --ccache، ولا استعادةَ ولا حفظ.
+        for ctx in self.cases():
+            key = ctx["steps.ccache.outputs.key"]
+            with self.subTest(key=key, outcome=ctx["steps.build.outcome"]):
+                self.assertEqual(self.env("build", ctx)["CCACHE"], "/rt/ccache" if key else "")
+                if not key:
+                    for step in ("ccache restore", "ccache filled"):
+                        self.assertFalse(gh_runs(self.steps[step].get("if"), ctx), step)
+
+    def test_saved_after_failure_when_filled(self) -> None:
+        # ويُحفظ بعد الفشل والمهلة أيضًا، ولا يُحفظ ما لا مدخلَ فيه، ولا بعد بناءٍ تُخطّي. ويُنظَّف بعد حفظٍ نجح وحده.
+        for ctx in self.cases():
+            key, outcome = ctx["steps.ccache.outputs.key"], ctx["steps.build.outcome"]
+            with self.subTest(key=key, outcome=outcome, save=ctx["steps.ccache-filled.outputs.save"]):
+                filled = gh_runs(self.steps["ccache filled"].get("if"), ctx)
+                self.assertEqual(filled, bool(key) and outcome != "skipped")
+                # وخطوةٌ لم تُشغَّل لا مخرَجَ لها.
+                after = {**ctx, "steps.ccache-filled.outputs.save": ctx["steps.ccache-filled.outputs.save"] if filled else ""}
+                saved = gh_runs(self.steps["ccache save"].get("if"), after)
+                self.assertEqual(saved, filled and ctx["steps.ccache-filled.outputs.save"] == "true")
+                for outcome_of_save in ("success", "failure", "skipped"):
+                    self.assertEqual(gh_runs(self.steps["ccache prune"].get("if"),
+                                             {**ctx, "steps.ccache-save.outcome": outcome_of_save}),
+                                     outcome_of_save == "success")
+        self.assertEqual(self.steps["ccache prune"].get("continue-on-error"), "true")
+
+    def test_keys_agree(self) -> None:
+        # ما يُحفظ باسمٍ فريدٍ لكلّ تشغيل، تجده الاستعادةُ التالية ببادئته، ولا يحذفه التنظيف.
+        ctx = self.ctx(False, "K")
+        restore = {k: gh_text(v, ctx) for k, v in self.steps["ccache restore"]["with"].items()}
+        save = {k: gh_text(v, ctx) for k, v in self.steps["ccache save"]["with"].items()}
+        prune = self.env("ccache prune", ctx)
+        self.assertEqual(save["key"], "K-71-2")
+        self.assertEqual(restore["key"], save["key"])
+        self.assertEqual(prune["SAVED"], save["key"])
+        self.assertEqual(restore["restore-keys"], "K-")
+        self.assertEqual(prune["PREFIX"], "K-")
+        self.assertEqual(prune["REF"], "refs/heads/main")
+        self.assertEqual({restore["path"], save["path"]}, {"/rt/ccache"})
+
+    # ── ما تفعله bash بالخطوات، حقًّا ──
+    def bash(self, step: str, env: dict, fakes: dict[str, str]) -> subprocess.Popen:
+        # كما يشغّلها GitHub: bash --noprofile --norc -eo pipefail، والأدواتُ المستبدَلة أوّلَ PATH.
+        bin_dir = self.tmp / "fake-bin"
+        bin_dir.mkdir(exist_ok=True)
+        for name, body in fakes.items():
+            (bin_dir / name).write_bytes(("#!/bin/sh\n" + body).encode("utf-8"))
+            (bin_dir / name).chmod(0o755)
+        script = self.tmp / "step.sh"
+        script.write_bytes(self.steps[step]["run"].encode("utf-8"))
+        (self.tmp / "github_output").write_bytes(b"")
+        return subprocess.Popen(["bash", "--noprofile", "--norc", "-eo", "pipefail", str(script)],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.tmp,
+                                env={**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                                     "GITHUB_OUTPUT": str(self.tmp / "github_output"),
+                                     "RUNNER_TEMP": str(self.tmp), **env})
+
+    def finished(self, proc: subprocess.Popen) -> None:
+        out, err = proc.communicate(timeout=30)
+        self.assertEqual(proc.returncode, 0, err.decode("utf-8", "replace"))
+
+    @unittest.skipIf(os.name == "nt", "خطواتُ bash على POSIX، كما في preflight")
+    def test_build_step_argv(self) -> None:
+        # الخطوةُ تستبدل نفسَها بـpython (exec)، فإليه يصل SIGINT الإلغاء. ووسائطُه في كلّ حالة يقبلها build_llvm.py.
+        fake = 'echo "$$" > "$OUT.pid"\nprintf "%s\\n" "$@" > "$OUT"\n'
+        out = self.tmp / "argv"
+        work = self.tmp / "work"
+        work.mkdir()
+        for publish in (False, True):
+            for key in ("", "K"):
+                with self.subTest(publish=publish, key=key):
+                    proc = self.bash("build", {**self.env("build", self.ctx(publish, key)), "OUT": str(out)},
+                                     {"python": fake})
+                    self.finished(proc)
+                    self.assertEqual(int(Path(f"{out}.pid").read_text()), proc.pid, "بلا exec")
+                    argv = out.read_text(encoding="utf-8").splitlines()
+                    self.assertEqual(argv[0], "tools/llvm_build/build_llvm.py")
+                    flags = [a for a in argv if a.startswith("--ccache")]
+                    self.assertEqual(flags, (["--ccache"] + (["--ccache-cold"] if publish else [])) if key else [])
+                    if key:
+                        self.assertEqual(argv[argv.index("--ccache") + 1], "/rt/ccache")
+                    # والوسائطُ نفسُها مقبولةٌ في build_llvm.py (--dry-run لا يبني ولا يكتب).
+                    args = [str(work) if a == "/w" else a for a in argv[1:]]
+                    result = subprocess.run([sys.executable, str(HERE / "build_llvm.py"), *args, "--dry-run"],
+                                            capture_output=True, text=True, encoding="utf-8", cwd=self.tmp,
+                                            env={**os.environ, "PYTHONIOENCODING": "utf-8",
+                                                 "PYTHONDONTWRITEBYTECODE": "1"})
+                    self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(os.listdir(work), [])
+
+    @unittest.skipIf(os.name == "nt", "خطواتُ bash على POSIX، كما في preflight")
+    def test_filled_step(self) -> None:
+        # ذاكرةٌ ليس فيها إلّا ملفّاتُ ccache التي ليست مداخل فارغة، فلا تُحفظ فوق ما قبلها.
+        cache = self.tmp / "ccache"
+        for rel in ("ccache.conf", "CACHEDIR.TAG", "stats", "0/stats", "0/stats.lock", "1/x.alive", "tmp/abc.tmp"):
+            (cache / rel).parent.mkdir(parents=True, exist_ok=True)
+            (cache / rel).write_bytes(b"")
+        self.finished(self.bash("ccache filled", {"DIR": str(cache)}, {}))
+        self.assertEqual((self.tmp / "github_output").read_bytes(), b"")
+        (cache / "0" / "a").mkdir()
+        (cache / "0" / "a" / "bcdefR").write_bytes(b"x")
+        self.finished(self.bash("ccache filled", {"DIR": str(cache)}, {}))
+        self.assertEqual((self.tmp / "github_output").read_bytes(), b"save=true\n")
+
+    @unittest.skipIf(os.name == "nt", "خطواتُ bash على POSIX، كما في preflight")
+    def test_prune_step(self) -> None:
+        # يُحذف ما قبل المحفوظ على المرجع نفسه وحده، ولا يُحذف شيءٌ ما لم يُرَ المحفوظُ في القائمة.
+        gh = 'echo "$*" >> "$GH_LOG"\nif [ "$2" = list ]; then printf "%s" "$GH_CACHES"; fi\n'
+        env = self.env("ccache prune", self.ctx(False, "K"))
+        log = self.tmp / "gh.log"
+        for caches, deleted in (("11 K-5-1\n12 K-71-2\n13 K-60-1\n", ["11", "13"]),
+                                ("11 K-5-1\n13 K-60-1\n", []), ("", [])):
+            with self.subTest(caches=caches):
+                log.write_bytes(b"")
+                self.finished(self.bash("ccache prune", {**env, "GH_LOG": str(log), "GH_CACHES": caches}, {"gh": gh}))
+                calls = log.read_text(encoding="utf-8").splitlines()
+                self.assertIn("--key K- --ref refs/heads/main", calls[0])
+                self.assertEqual(calls[1:], [f"cache delete {i}" for i in deleted])
 
 
 class HostsMatrix(unittest.TestCase):
@@ -849,8 +1425,61 @@ class Verify(Temp):
         elf.parent.mkdir()
         elf.write_bytes(b"\x7fELF" + b"GLIBC_2.34\x00")
         self.assertEqual(self.verify({"glibc_max": "2.34"}), {"glibc_needed": "2.34"})
+        # 2.3.4 أقدمُ من 2.34 بالأرقام، لا بالنصّ.
+        elf.write_bytes(b"\x7fELF" + b"GLIBC_2.3.4\x00")
+        self.assertEqual(self.verify({"glibc_max": "2.34"}), {"glibc_needed": "2.3.4"})
         elf.write_bytes(b"\x7fELF" + b"GLIBC_2.35\x00")
         self.fails(self.verify, {"glibc_max": "2.34"}, want="2.35")
+
+    def test_glibc_symlink_named_once(self) -> None:
+        # الرابطُ الرمزيّ إلى ملفٍّ يتجاوز الحدّ لا يُسمّى، ويُسمّى هدفُه وحده.
+        if not can_symlink(self.tmp):
+            self.skipTest("لا روابطَ رمزيّةً هنا")
+        (self.install / "bin" / "real").write_bytes(b"\x7fELF" + b"GLIBC_2.35\x00")
+        os.symlink(self.install / "bin" / "real", self.install / "bin" / "link")
+        self.fails(self.verify, {"glibc_max": "2.34"}, want="bin/real (2.35)")
+        self.assertNotIn("bin/link", self.err.getvalue())
+
+    def test_glibc_names_offenders(self) -> None:
+        # الرسالةُ تسمّي ما يتجاوز الحدَّ وحده، فيُعرف ما يُصلح بلا بحث (كما كان llvm-exegesis على لينكس).
+        for rel, versions in (("bin/llvm-exegesis", b"GLIBC_2.35\x00"), ("bin/ok", b"GLIBC_2.34\x00"),
+                              ("lib/x.so", b"GLIBC_2.17\x00GLIBC_2.36\x00")):
+            path = self.install / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"\x7fELF" + versions)
+        self.fails(self.verify, {"glibc_max": "2.34"}, want="2.36")
+        message = self.err.getvalue()
+        self.assertIn("bin/llvm-exegesis (2.35)", message)
+        self.assertIn("lib/x.so (2.36)", message)
+        self.assertNotIn("bin/ok", message)
+
+    def test_glibc_offenders_capped(self) -> None:
+        # عشرون اسمًا على الأكثر بترتيبٍ ثابت، وعددُ الباقي. وbin/a آخرُها في sorted (الكبيرةُ قبل الصغيرة)،
+        # وأوّلُها في ترتيب NTFS، فيظهر إن فات الترتيب.
+        for i in range(20):
+            (self.install / "bin" / f"B{i:02}").write_bytes(b"\x7fELF" + b"GLIBC_2.35\x00")
+        self.fails(self.verify, {"glibc_max": "2.34"}, want="bin/B19 (2.35)")
+        self.assertNotIn("غيرُها", self.err.getvalue())
+        self.err.seek(0)
+        self.err.truncate()
+        (self.install / "bin" / "a").write_bytes(b"\x7fELF" + b"GLIBC_2.35\x00")
+        self.fails(self.verify, {"glibc_max": "2.34"}, want="bin/B19 (2.35)")
+        self.assertIn("و1 غيرُها", self.err.getvalue())
+        self.assertNotIn("bin/a", self.err.getvalue())
+
+    def test_glibc_no_elf(self) -> None:
+        # لا ELF في التثبيت: لا يُطلب شيءٌ من glibc، ولا ينهار max على قائمةٍ فارغة.
+        self.assertEqual(self.verify({"glibc_max": "2.34"}), {"glibc_needed": "2.0"})
+
+    def test_glibc_versions_per_file(self) -> None:
+        (self.install / "bin" / "a").write_bytes(b"\x7fELF" + b"GLIBC_2.3.4\x00GLIBC_2.17\x00")
+        # بعد bin/a في ترتيب NTFS: فإن بقي الأحدثُ من ملفٍّ سابق نُسب إليه 2.17.
+        (self.install / "bin" / "b").write_bytes(b"\x7fELF" + b"GLIBC_2.2.5\x00")
+        (self.install / "README").write_bytes(b"GLIBC_2.99\x00")
+        # ليس ELF: llvm-config المزيّف فارغ، وREADME نصّ. و2.17 أحدثُ من 2.3.4.
+        self.assertEqual(build_llvm.glibc_versions(self.install), {"bin/a": (17, 0), "bin/b": (2, 5)})
+        self.assertEqual(build_llvm.glibc_text((3, 4)), "2.3.4")
+        self.assertEqual(build_llvm.glibc_text((17, 0)), "2.17")
 
 
 class CheckBootstrap(Temp):
@@ -889,7 +1518,7 @@ class Main(Temp):
     def setUp(self) -> None:
         super().setUp()
         self.work = self.tmp / "work"
-        self.calls = []
+        self.calls, self.envs, self.fail_on = [], [], None
         patch = lambda name, **kw: self.stack.enter_context(mock.patch.object(build_llvm, name, **kw))
         patch("fetch", side_effect=lambda url, sha, d: self.calls.append(("fetch", url)) or d / "x.tar.xz")
         patch("extract", side_effect=lambda archive, parent, keep, root_name=None: parent / "root")
@@ -914,6 +1543,9 @@ class Main(Temp):
 
     def run_command(self, command, env, deadline=None) -> None:
         self.calls.append(("run", command, deadline))
+        self.envs.append(env)
+        if command[-1] == self.fail_on:
+            build_llvm.fail("فشل")
         if command[-1] == "install":
             version = build_llvm.load_recipe()[0]["llvm"]["version"]
             self.install_seen = sorted(p.name for p in (self.work / f"sad-llvm-{version}").glob("*")) \
@@ -985,6 +1617,131 @@ class Main(Temp):
             self.fails(self.main, "--host", "linux-x64", "--work", str(self.work), want="ninja")
         self.assertEqual(self.calls, [])
 
+    # ── ccache ──
+    def mac(self) -> None:
+        self.stack.enter_context(mock.patch.object(
+            build_llvm, "xcode_environment",
+            return_value=({"PATH": "/os", "CCACHE_DISABLE": "1"}, {"xcode": "26.6", "xcode_build": "17F1", "macos_sdk": "26.5"})))
+        self.ccache = Path("/w/ccache-1/ccache")
+        self.stack.enter_context(mock.patch.object(
+            build_llvm, "install_ccache", side_effect=lambda recipe, dl, work: self.calls.append(("ccache",)) or self.ccache))
+        self.stats = self.stack.enter_context(mock.patch.object(build_llvm, "ccache_stats"))
+
+    def test_ccache_build(self) -> None:
+        self.mac()
+        cache = self.tmp / "cache"
+        self.main("--host", "macos-x64", "--work", str(self.work), "--ccache", str(cache))
+        kinds = [c[0] for c in self.calls]
+        # ccache قبل تنزيل المصدر، فيفشل في ثوانٍ إن خالف.
+        self.assertEqual(kinds[:2], ["ccache", "fetch"])
+        runs = [c[1] for c in self.calls if c[0] == "run"]
+        cmake, zero, build, install = runs
+        # لا يُضاف إلى أمر cmake إلّا المشغِّل: أوامرُ الترجمة نفسُها بـccache وبغيره.
+        recipe = build_llvm.load_recipe()[0]
+        plain = build_llvm.cmake_definitions(recipe, recipe["host"]["macos-x64"], None)
+        self.assertEqual(cmake[cmake.index(plain[0]):], plain + build_llvm.ccache_definitions(self.ccache))
+        self.assertEqual(zero, [str(self.ccache), "--zero-stats"])
+        self.assertEqual(install[-1], "install")
+        # والبيئةُ بإعداد السكربت وحده، في cmake وninja.
+        for env in self.envs:
+            self.assertEqual(env["CCACHE_CONFIGPATH"], str(self.work.resolve() / "ccache.conf"))
+            self.assertNotIn("CCACHE_DISABLE", env)
+        self.assertEqual(self.stats.call_count, 1)
+        stamp = [c for c in self.calls if c[0] == "stamp"][0][1]
+        self.assertEqual((stamp["ccache"], stamp["ccache_cache"]), (recipe["ccache"]["version"], "empty"))
+
+    def test_ccache_restored_and_stats_after_failure(self) -> None:
+        # الإحصاءُ يُطبع وإن فشل البناء، والختمُ يقول إنّ الذاكرة مستعادة.
+        self.mac()
+        cache = self.tmp / "cache"
+        (cache / "0").mkdir(parents=True)
+        self.fail_on = "install"
+        self.fails(self.main, "--host", "macos-x64", "--work", str(self.work), "--ccache", str(cache), want="فشل")
+        self.assertEqual(self.stats.call_count, 1)
+        self.fail_on = None
+        self.main("--host", "macos-x64", "--work", str(self.work), "--ccache", str(cache), "--force")
+        stamp = [c for c in self.calls if c[0] == "stamp"][0][1]
+        self.assertEqual(stamp["ccache_cache"], "restored")
+
+    def test_ccache_cold_rejects_restored(self) -> None:
+        # بناءُ النشر لا يقرأ ذاكرة: يرفضها قبل أيّ تنزيل. وذاكرةٌ فيها ccache.conf وحده فارغة.
+        self.mac()
+        cache = self.tmp / "cache"
+        cache.mkdir()
+        (cache / "ccache.conf").write_bytes(b"")
+        (cache / "a").write_bytes(b"")
+        self.fails(self.main, "--host", "macos-x64", "--work", str(self.work), "--ccache", str(cache),
+                   "--ccache-cold", want="--ccache-cold")
+        self.assertEqual(self.calls, [])
+        (cache / "a").unlink()
+        self.main("--host", "macos-x64", "--work", str(self.work), "--ccache", str(cache), "--ccache-cold")
+        stamp = [c for c in self.calls if c[0] == "stamp"][0][1]
+        self.assertEqual(stamp["ccache_cache"], "empty")
+
+    def test_ccache_cold_needs_ccache(self) -> None:
+        with self.assertRaises(SystemExit) as caught:
+            self.main("--host", "macos-x64", "--work", str(self.work), "--ccache-cold")
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("--ccache-cold مع --ccache", self.err.getvalue())
+
+    def test_ccache_other_host_rejected(self) -> None:
+        self.fails(self.main, "--host", "linux-x64", "--work", str(self.work), "--ccache", str(self.tmp / "c"),
+                   want="[ccache].hosts")
+        self.assertEqual(self.calls, [])
+
+    def test_no_ccache_without_flag(self) -> None:
+        # وبلا --ccache لا ccache على أيّ منصّة، ولو كانت في [ccache].
+        self.mac()
+        self.main("--host", "macos-x64", "--work", str(self.work))
+        self.assertNotIn(("ccache",), self.calls)
+        cmake = [c[1] for c in self.calls if c[0] == "run"][0]
+        self.assertFalse([d for d in cmake if "LAUNCHER" in d])
+        self.assertFalse(self.stats.called)
+        stamp = [c for c in self.calls if c[0] == "stamp"][0][1]
+        self.assertNotIn("ccache", stamp)
+
+    def test_ccache_key_printed(self) -> None:
+        # llvm.yml يأخذ المفتاحَ من stdout كلِّه (key=$(…))، فلا يُطبع فيه غيرُه: log الحقيقيُّ هنا لا المستبدَل.
+        self.mac()
+        self.stack.enter_context(mock.patch.object(build_llvm, "log", REAL_LOG))
+        # ولا تُسأل أدواتُ منصّةٍ ليست في [ccache]: vcvarsall على Windows دقيقةٌ بلا فائدة، وقد يفشل.
+        self.stack.enter_context(mock.patch.object(
+            build_llvm, "msvc_environment", side_effect=AssertionError("سُئلت أدواتُ مايكروسوفت لمفتاحٍ لا يُطبع")))
+
+        class Out(io.StringIO):
+            def reconfigure(self, **kw) -> None:
+                pass
+
+        for host, want in (("macos-x64", True), ("linux-x64", False), ("windows-x64", False)):
+            with self.subTest(host=host), contextlib.redirect_stdout(Out()) as out:
+                self.main("--host", host, "--work", str(self.work), "--ccache-key")
+                if want:
+                    recipe = build_llvm.load_recipe()[0]
+                    self.assertEqual(out.getvalue(), build_llvm.ccache_key(
+                        recipe, host, {"xcode": "26.6", "xcode_build": "17F1", "macos_sdk": "26.5"}) + "\n")
+                else:
+                    self.assertEqual(out.getvalue(), "")
+        self.assertEqual(self.calls, [], "--ccache-key لا يبني")
+        self.assertFalse(self.work.exists(), "--ccache-key كتب في مجلّد العمل")
+
+    def test_ccache_changes_only_launcher(self) -> None:
+        # قرارُ المالك: أوامرُ البناء بـccache هي نفسُها بغيره، ويزيد أمرُ cmake المشغِّلَ وحده (ثلاثة تعريفاتٍ في
+        # آخره)، ويُصفَّر الإحصاءُ قبل ninja. والبيئةُ نفسُها بلا CCACHE_* الموروث، ومعها CCACHE_CONFIGPATH وحده.
+        self.mac()
+        self.main("--host", "macos-x64", "--work", str(self.work), "--jobs", "3", "--deadline-minutes", "5")
+        plain = [(c[1], c[2] is None) for c in self.calls if c[0] == "run"]
+        plain_envs = self.envs
+        self.calls, self.envs = [], []
+        self.main("--host", "macos-x64", "--work", str(self.work), "--jobs", "3", "--deadline-minutes", "5",
+                  "--force", "--ccache", str(self.tmp / "cache"))
+        cached = [(c[1], c[2] is None) for c in self.calls if c[0] == "run"]
+        launcher = build_llvm.ccache_definitions(self.ccache)
+        self.assertEqual(cached, [(plain[0][0] + launcher, True), ([str(self.ccache), "--zero-stats"], True),
+                                  *plain[1:]])
+        drop = lambda env: {k: v for k, v in env.items() if not k.upper().startswith("CCACHE_")}
+        for before, after in zip([plain_envs[0], plain_envs[0], *plain_envs[1:]], self.envs):
+            self.assertEqual(drop(after), drop(before))
+            self.assertEqual(set(after) - set(drop(after)), {"CCACHE_CONFIGPATH"})
 
 class CheckSource(Temp):
     # فحصُ المصدر (--check-source): ما يُفكّ ويُضبط لكلّ منصّة، بلا تنزيلٍ ولا cmake (مستبدَلان).
@@ -1028,14 +1785,25 @@ class CheckSource(Temp):
         self.assertIn("-DLLVM_ENABLE_RUNTIMES=compiler-rt", out)
         self.assertIn("-DCOMPILER_RT_SANITIZERS_TO_BUILD=asan", out)
 
-    def run_check(self, tools=("cmake", "ninja")) -> list:
+    def run_check(self, tools=("cmake", "ninja"), undeclared=()) -> list:
         calls = []
         patch = lambda name, **kw: self.stack.enter_context(mock.patch.object(build_llvm, name, **kw))
         patch("fetch", side_effect=lambda url, sha, d: calls.append(("fetch", url)) or d / "llvm-project-x.src.tar.xz")
         # ويُسجَّل أكان مجلّدُ الفكّ موجودًا حين يُفكّ: extract يأخذ الموجودَ كما هو.
         patch("extract", side_effect=lambda archive, parent, keep, root_name=None:
               calls.append(("extract", parent, keep, parent.exists())) or parent / "root")
-        patch("run_quiet", side_effect=lambda command: calls.append(("run", command)))
+
+        def quiet(command: list) -> None:
+            calls.append(("run", command))
+            # ضبطُ CMake يكتب CMakeCache.txt، وفيه كلُّ -D: ما أعلنه المشروعُ خيارًا BOOL، وما في undeclared
+            # UNINITIALIZED كما يكتبه CMake لاسمٍ لا يعلنه.
+            if command[0] == "/os/cmake":
+                build = Path(command[command.index("-B") + 1])
+                build.mkdir(parents=True, exist_ok=True)
+                pairs = [d[2:].split("=", 1) for d in command if d.startswith("-D")]
+                lines = [f"{k}:{'UNINITIALIZED' if k in undeclared else 'BOOL'}={v}" for k, v in pairs]
+                (build / "CMakeCache.txt").write_bytes("\n".join(lines).encode("utf-8"))
+        patch("run_quiet", side_effect=quiet)
         self.stack.enter_context(mock.patch.object(
             build_llvm.shutil, "which", side_effect=lambda tool, path=None: f"/os/{tool}" if tool in tools else None))
         build_llvm.check_source(self.recipe, self.tmp)
@@ -1119,6 +1887,27 @@ class CheckSource(Temp):
                 [keep] = [k for name, k in built if name == source]
                 mine = checked["src-" + ("+".join(sorted(build_llvm.source_projects(self.values(host)))) or "llvm")]
                 self.assertEqual([p for p in probes if keep(p)], [p for p in probes if mine(p)])
+
+    def test_no_launcher(self) -> None:
+        # فحصُ المصدر بلا ccache.
+        runs = [c[1] for c in self.run_check() if c[0] == "run"]
+        self.assertFalse([d for r in runs for d in r if "LAUNCHER" in d])
+
+    def test_undeclared_toggle_fails(self) -> None:
+        # مفتاحُ أداةٍ لا يعلنه CMake (اسمٌ خاطئ أو مجلّدٌ حُذف) يوقف الفحصَ ويُسمّى مع منصّته، بعد ضبطها وقبل ninja -n.
+        with self.assertRaises(SystemExit):
+            self.run_check(undeclared={"CLANG_TOOL_LIBCLANG_BUILD"})
+        self.assertIn("وصفة macos-x64", self.err.getvalue())
+        self.assertIn("CLANG_TOOL_LIBCLANG_BUILD", self.err.getvalue())
+        last = build_llvm.run_quiet.call_args_list[-1][0][0]
+        self.assertEqual(last[0], "/os/cmake")
+        self.assertEqual(last[last.index("-B") + 1], str(self.tmp / "build-macos-x64"))
+
+    def test_shared_toggle_checked_on_first_host(self) -> None:
+        # ومفتاحُ llvm-exegesis المشترك يُفحص من أوّل منصّة.
+        with self.assertRaises(SystemExit):
+            self.run_check(undeclared={"LLVM_TOOL_LLVM_EXEGESIS_BUILD"})
+        self.assertIn(f"وصفة {build_llvm.HOSTS[0]}", self.err.getvalue())
 
     def test_missing_tools_fail_before_download(self) -> None:
         with self.assertRaises(SystemExit):
