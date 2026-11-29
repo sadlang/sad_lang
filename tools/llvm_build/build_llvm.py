@@ -324,7 +324,7 @@ def tool_version(tool: str, env: dict[str, str] | None) -> str:
 
 
 def run(command: list[str], env: dict[str, str] | None, deadline: float | None = None) -> None:
-    # deadline وقتٌ مطلق (time.monotonic): يُوقَف الأمرُ عنده برسالة، قبل أن يقتل التكاملُ المستمرّ المهمّةَ
+    # deadline وقتٌ مطلق (time.monotonic): يُوقَف الأمرُ عنده برسالة، قبل أن يقتل التكاملُ المستمرّ العملَ
     # بلا أثر، فتُعرف النسبةُ المنجزة من سجلّ ninja.
     # ويُشغَّل في مجموعة عمليّاتٍ وحده، فيُوقَف عند المهلة هو وكلُّ ما أطلقه (المترجماتُ تحت ninja، stop_group)،
     # لا ninja وحده: فلا تبقى مترجماتٌ تكتب في ذاكرة ccache وهي تُحفظ بعد المهلة.
@@ -339,7 +339,7 @@ def run(command: list[str], env: dict[str, str] | None, deadline: float | None =
         stop_group(process)
         fail("بلغ البناءُ المهلةَ الداخليّة (--deadline-minutes) فأُوقف. وما أُنجز منه في سجلّ ninja أعلاه")
     except BaseException:
-        # إلغاءُ المهمّة (SIGINT) لا يصل إلى مجموعةٍ أخرى، فتُوقَف هنا. والمشغِّلُ يرسله إلى عمليّة الخطوة وحدها،
+        # إلغاءُ العمل (SIGINT) لا يصل إلى مجموعةٍ أخرى، فتُوقَف هنا. والمشغِّلُ يرسله إلى عمليّة الخطوة وحدها،
         # فخطوةُ build في llvm.yml تشغّل السكربتَ بـexec.
         stop_group(process)
         raise
