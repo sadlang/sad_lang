@@ -1,14 +1,14 @@
 """Download the prebuilt pinned LLVM package for this machine (Q-7)."""
 
-# سكربتُ التنزيل الواحد: لا يبني المتطوّعُ LLVM أبدًا (ق‑٧)، بل ينزّل حزمةَ منصّته من إصدار llvm-<الإصدار>
+# سكربتُ التنزيل الواحد: لا يبني المتطوّعُ LLVM أبدًا (ق‑٧)، بل ينزّل حزمةَ منصّته من إصدار llvm-<version>-<revision>
 # في هذا المستودع، ويتحقّق من بصمتها المثبَّتة في الوصفة، ثمّ يفكّها.
 # الاستعمال:
 #   python tools/llvm_build/fetch_llvm.py --dest C:\llvm
 #   python tools/llvm_build/fetch_llvm.py --dest ~/llvm --host linux-arm64
-#   python tools/llvm_build/fetch_llvm.py --dest ~/llvm --archive sad-llvm-23.1.3-linux-x64.tar.xz   (بلا إنترنت)
+#   python tools/llvm_build/fetch_llvm.py --dest ~/llvm --archive sad-llvm-23.1.3-1-linux-x64.tar.xz   (بلا إنترنت)
 #
 # البصمةُ في [package] من llvm_build.toml هي الفحصُ الإلزاميّ. والتحقّقُ من شهادة المنشأ إضافيّ لمن عنده gh:
-#   gh attestation verify sad-llvm-23.1.3-linux-x64.tar.xz -R sadlang/sad_lang
+#   gh attestation verify sad-llvm-23.1.3-1-linux-x64.tar.xz -R sadlang/sad_lang
 
 import argparse
 import ctypes
@@ -74,11 +74,11 @@ def main() -> None:
 
     recipe, _ = recipe_tools.load_recipe()
     host = args.host or this_host()
-    version = recipe["llvm"]["version"]
-    name = f"sad-llvm-{version}-{host}"
+    release = recipe_tools.release_name(recipe)
+    name = f"sad-llvm-{release}-{host}"
     sha256 = recipe.get("package", {}).get(host)
     if not sha256:
-        recipe_tools.fail(f"لم تُنشر حزمةُ {host} لـLLVM {version} بعد، فلا بصمةَ لها في [package] من الوصفة")
+        recipe_tools.fail(f"لم تُنشر حزمةُ {host} للإصدار llvm-{release} بعد، فلا بصمةَ لها في [package] من الوصفة")
 
     dest = args.dest.expanduser().resolve()
     if (dest / name).exists():
@@ -89,11 +89,11 @@ def main() -> None:
         if actual != sha256:
             recipe_tools.fail(f"بصمةُ {archive.name} لا تطابق الوصفة:\n  المتوقَّع {sha256}\n  الموجود   {actual}")
     else:
-        url = f"{REPO}/releases/download/llvm-{version}/{name}.tar.xz"
-        archive = recipe_tools.fetch(url, sha256, dest / f"dl-{version}")
+        url = f"{REPO}/releases/download/llvm-{release}/{name}.tar.xz"
+        archive = recipe_tools.fetch(url, sha256, dest / f"dl-{release}")
     # المجلّدُ في الحزمة باسمها المنشور، وإن أُعيدت تسميةُ الملفّ المنقول بلا إنترنت.
     root = recipe_tools.extract(archive, dest, lambda rel: True, root_name=name)
-    recipe_tools.log(f"تمّ. LLVM {version} في {root}، وllvm-config في {root / 'bin'}")
+    recipe_tools.log(f"تمّ. LLVM {recipe['llvm']['version']} في {root}، وllvm-config في {root / 'bin'}")
 
 
 if __name__ == "__main__":

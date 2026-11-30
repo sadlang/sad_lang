@@ -175,6 +175,17 @@ class Recipe(unittest.TestCase):
         self.assertEqual(self.recipe["schema"], 1)
         self.assertEqual(set(self.recipe["host"]), set(build_llvm.HOSTS))
 
+    def test_release_name(self) -> None:
+        llvm = self.recipe["llvm"]
+        self.assertEqual(build_llvm.release_name(self.recipe), f"{llvm['version']}-{llvm['revision']}")
+        self.assertEqual(build_llvm.release_name({"llvm": {"version": "1.2.3", "revision": 12}}), "1.2.3-12")
+        # عددٌ صحيحٌ من ١: لا نصّ، ولا True (وهو int في Python)، ولا صفر، ولا غياب.
+        for bad in ({"revision": "1"}, {"revision": True}, {"revision": 0}, {"revision": 1.0}, {}):
+            with self.subTest(bad=bad), mock.patch.object(build_llvm, "fail", side_effect=SystemExit(1)) as fail:
+                with self.assertRaises(SystemExit):
+                    build_llvm.release_name({"llvm": {"version": "1.2.3", **bad}})
+                self.assertIn("revision", fail.call_args.args[0])
+
     def test_pinned_downloads(self) -> None:
         version = self.recipe["llvm"]["version"]
         llvm = self.recipe["llvm"]
@@ -725,8 +736,7 @@ class FetchOffline(Temp):
     def setUp(self) -> None:
         super().setUp()
         recipe, raw = build_llvm.load_recipe()
-        self.version = recipe["llvm"]["version"]
-        self.name = f"sad-llvm-{self.version}-linux-x64"
+        self.name = f"sad-llvm-{build_llvm.release_name(recipe)}-linux-x64"
         install = self.tmp / "install"
         (install / "bin").mkdir(parents=True)
         (install / "bin" / "llvm-config").write_bytes(b"x")
@@ -767,6 +777,15 @@ class FetchOffline(Temp):
     def test_unpublished_host(self) -> None:
         self.fails(self.main, "--dest", str(self.tmp / "dest"), "--host", "macos-x64",
                    "--archive", str(self.archive), want="macos-x64")
+
+    def test_download_url_has_revision(self) -> None:
+        # التنزيلُ من إصدار llvm-<version>-<revision>، والحزمةُ باسمه.
+        self.recipe["llvm"] = {**self.recipe["llvm"], "version": "9.8.7", "revision": 4}
+        with mock.patch.object(fetch_llvm.recipe_tools, "fetch", side_effect=RuntimeError("stop")) as fetch:
+            with self.assertRaises(RuntimeError):
+                self.main("--dest", str(self.tmp / "dest"), "--host", "linux-x64")
+        self.assertEqual(fetch.call_args.args[0],
+                         f"{fetch_llvm.REPO}/releases/download/llvm-9.8.7-4/sad-llvm-9.8.7-4-linux-x64.tar.xz")
 
 
 class RecipeDigest(unittest.TestCase):
@@ -1191,6 +1210,19 @@ class Workflow(Temp):
         self.assertEqual(self.steps["ccache restore"]["uses"].split("@")[0], "actions/cache/restore")
         self.assertEqual(self.steps["ccache save"]["uses"].split("@")[0], "actions/cache/save")
         self.assertEqual(self.yml["jobs"]["build"]["permissions"], {"contents": "read", "actions": "write"})
+
+    def test_publish_release_name(self) -> None:
+        # اسمُ الإصدار من release_name في خطوة checksums، ويصل إلى draft وpublish. وفارغًا يوقف الخطوة،
+        # فلا تُنشر مسودّةٌ بالوسم «llvm-» وتثبت.
+        steps = {step.get("name"): step for step in self.yml["jobs"]["publish"]["steps"]}
+        self.assertIn("b.release_name(b.load_recipe()[0])", steps["checksums"]["run"])
+        self.assertIn('echo "release=$release" >> "$GITHUB_OUTPUT"', steps["checksums"]["run"])
+        self.assertEqual(steps["checksums"].get("id"), "sums")
+        for name in ("draft", "publish"):
+            with self.subTest(step=name):
+                self.assertEqual(steps[name]["env"]["RELEASE"], "${{ steps.sums.outputs.release }}")
+                self.assertIn('tag="llvm-${RELEASE:?}"', steps[name]["run"])
+                self.assertNotIn("$VERSION", steps[name]["run"])
 
     def test_publish_never_reads_cache(self) -> None:
         # قرارُ المالك: بناءُ النشر لا يقرأ الذاكرة. فلا تُستعاد فيه، ويُعطى --ccache-cold فيرفض ما وجد.
@@ -1766,8 +1798,8 @@ class Main(Temp):
         self.assertEqual(install[2], build[2])
         stamp = [c for c in self.calls if c[0] == "stamp"][0]
         self.assertEqual(stamp[1], {"cmake": "v:/os/cmake", "ninja": "v:/os/ninja"})
-        version = build_llvm.load_recipe()[0]["llvm"]["version"]
-        self.assertEqual([c for c in self.calls if c[0] == "package"], [("package", f"sad-llvm-{version}-linux-x64")])
+        release = build_llvm.release_name(build_llvm.load_recipe()[0])
+        self.assertEqual([c for c in self.calls if c[0] == "package"], [("package", f"sad-llvm-{release}-linux-x64")])
 
     def test_force_removes_old_install_before_install(self) -> None:
         version = build_llvm.load_recipe()[0]["llvm"]["version"]
@@ -2453,6 +2485,68 @@ class CiDecideMain(Temp):
                "GH_REPO": "o/r", "SHA": "s"}
         code, out = self.main("verdict", env, ci_decide.Refused("down"))
         self.assertEqual((code, self.asked), (0, []), out)
+
+    def publish(self, gh, env: dict | None = None) -> tuple[int, str, list]:
+        # النشرُ يسأل GitHub هل نُشر الإصدارُ باسمه، قبل البناء.
+        calls = []
+
+        answers = list(gh) if isinstance(gh, list) else [gh, gh]
+
+        def fake_run(command, **kw):
+            calls.append(command)
+            answer = answers[len(calls) - 1]
+            if isinstance(answer, Exception):
+                raise answer
+            return subprocess.CompletedProcess(command, answer[0], "", answer[1])
+
+        env = env or {**DISPATCH, "PUBLISH": "true", "REF": "refs/heads/main", "GH_REPO": "o/r"}
+        with mock.patch.object(ci_decide.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(ci_decide, "build_digest", return_value="d1"):
+            code, out = self.main("changes", env)
+        return code, out, calls
+
+    def test_publish_refused_when_released(self) -> None:
+        recipe, raw = build_llvm.load_recipe()
+        recipe = {**recipe, "llvm": {**recipe["llvm"], "revision": 7}}
+        tag = f"llvm-{recipe['llvm']['version']}-7"
+        with mock.patch.object(build_llvm, "load_recipe", return_value=(recipe, raw)):
+            code, out, calls = self.publish((0, ""))
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"::error::الإصدار {tag} منشورٌ من قبل", out)
+        self.assertIn("revision", out)
+        self.assertEqual(calls, [["gh", "api", f"repos/o/r/releases/tags/{tag}", "--jq", ".url"]])
+
+    def test_publish_refused_when_tag_left(self) -> None:
+        # إصدارٌ حُذف وبقي وسمُه: اسمُه لا يُعاد، فيُرفض قبل البناء.
+        tag = f"llvm-{build_llvm.release_name(build_llvm.load_recipe()[0])}"
+        code, out, calls = self.publish([(1, "gh: Not Found (HTTP 404)"), (0, "")])
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"::error::الإصدار {tag} منشورٌ من قبل أو بقي وسمُه", out)
+        self.assertEqual(calls[1], ["gh", "api", f"repos/o/r/git/ref/tags/{tag}", "--jq", ".url"])
+
+    def test_publish_when_not_released(self) -> None:
+        code, out, calls = self.publish((1, "gh: Not Found (HTTP 404)"))
+        self.assertEqual(code, 0, out)
+        self.assertIn("build=true", out)
+        self.assertEqual(len(calls), 2)
+
+    def test_publish_refused_when_cannot_ask(self) -> None:
+        # لا يُفهم عطلٌ غيرُ 404 «لم يُنشر».
+        not_found = (1, "gh: Not Found (HTTP 404)")
+        for gh in ((1, "gh: Bad credentials (HTTP 401)"), (1, "connection reset"), OSError("no gh"),
+                   [not_found, (1, "gh: Bad credentials (HTTP 401)")], [not_found, OSError("no gh")]):
+            with self.subTest(gh=gh):
+                code, out, _ = self.publish(gh)
+                self.assertEqual(code, 1, out)
+                self.assertIn("::error::تعذّر", out)
+        code, out, calls = self.publish((1, "gh: Not Found (HTTP 404)"),
+                                        {**DISPATCH, "PUBLISH": "true", "REF": "refs/heads/main"})
+        self.assertEqual((code, calls), (1, []), out)
+        self.assertIn("::error::لا GH_REPO", out)
+
+    def test_build_without_publish_does_not_ask(self) -> None:
+        code, out, calls = self.publish((0, ""), {**DISPATCH, "GH_REPO": "o/r"})
+        self.assertEqual((code, calls), (0, []), out)
 
     def changes(self, prior, **env: str) -> tuple[int, dict, str]:
         decision = self.tmp / "decision"
