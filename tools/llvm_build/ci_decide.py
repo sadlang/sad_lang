@@ -12,6 +12,8 @@
 # - «البصمة» (digest): بصمةُ الوصفة كلِّها في الإيداع المبنيّ. يكتبها الحكمُ الناجحُ في ملاحظةٍ على فحصه،
 #   ولا يُقبل حكمٌ سابقٌ إلّا ببصمة الوصفة نفسها. فلا يمرّ بحكمٍ قديمٍ «لم تتغيّر الوصفة»، ولا بحكمٍ بُني على
 #   وصفةٍ غيرِها. وإن وُجد حكمٌ كهذا قبل البناء (دفعٌ لم يمسّ الوصفة، أو وسمٌ أُعيد) أُخذ ولم يُعد البناء.
+# - والنشرُ يُرفض قبل البناء إن كان الإصدارُ باسمه منشورًا، أو بقي وسمُه من إصدارٍ حُذف: فالإصدارُ الثابتُ
+#   لا يُكتب فوقه، ولا يُعاد اسمُه.
 # - والتشغيلُ اليدويّ لبعض المنصّات قياسٌ: يُسمّى عملُه «llvm (measure)»، فلا يمسّ الفحصَ الإلزاميّ.
 
 import hashlib
@@ -213,6 +215,23 @@ def prior_digests(repo: str, shas: list[str]) -> list[str]:
     return found
 
 
+def published(repo: str, tag: str) -> bool:
+    # هل للوسم إصدارٌ منشور، أو وسمٌ بقي من إصدارٍ حُذف؟ فاسمُ الإصدار الثابت لا يُعاد بعد حذفه.
+    # والمسودّةُ بلا وسم، فلا تظهر هنا، ويحذفها النشرُ ويعيدها. ولا يُفهم إلّا 404 «لا شيء»: عطلُ الشبكة
+    # أو حدُّ الطلبات يرفض، لا يُبنى ستَّ ساعاتٍ لنشرٍ يُرفض بعدها.
+    for path in (f"repos/{repo}/releases/tags/{tag}", f"repos/{repo}/git/ref/tags/{tag}"):
+        try:
+            out = subprocess.run(["gh", "api", path, "--jq", ".url"], capture_output=True, text=True,
+                                 encoding="utf-8")
+        except OSError as error:
+            raise Refused(f"تعذّر تشغيلُ gh: {error}") from None
+        if out.returncode == 0:
+            return True
+        if "HTTP 404" not in out.stderr:
+            raise Refused(f"تعذّر السؤالُ عن الإصدار {tag}: {out.stderr.strip()}")
+    return False
+
+
 def prior_shas(env: dict[str, str]) -> list[str]:
     # رأسُ الطلب، والرأسُ قبل هذا الدفع: فدفعٌ لم يمسّ الوصفة يأخذ حكمَ ما قبله إن كانت البصمةُ نفسها.
     return [sha for sha in (env.get("SHA", ""), env.get("BEFORE", "")) if sha and set(sha) != {"0"}]
@@ -231,6 +250,15 @@ def main() -> None:
                 if RECIPE_FILE in files:
                     same = build_llvm.same_recipe("HEAD^1", "HEAD")
             out = decide_changes(env, files, same)
+            if env.get("EVENT") == "workflow_dispatch" and env.get("PUBLISH") == "true":
+                tag = f"llvm-{build_llvm.release_name(build_llvm.load_recipe()[0])}"
+                if not env.get("GH_REPO"):
+                    raise Refused("لا GH_REPO في البيئة، فلا يُسأل هل نُشر الإصدار")
+                if published(env["GH_REPO"], tag):
+                    raise Refused(f"الإصدار {tag} منشورٌ من قبل أو بقي وسمُه، واسمُ الإصدار الثابت لا يُكتب فوقه "
+                                  "ولا يُعاد. "
+                                  "زد revision في [llvm] من الوصفة بطلب، ثمّ انشر")
+                print(f"لم يُنشر {tag} بعد")
             out["digest"] = build_digest() if out["recipe"] == "true" else ""
             if out["recipe"] == "true" and out["reuse"] == "false" and env.get("EVENT") == "pull_request" \
                     and env.get("GH_REPO") and prior_shas(env):

@@ -18,7 +18,7 @@
 #   لا يدعمه هذا السير: لا مشغّلَ فيه لـmerge_group، فيعلق الفحصُ الإلزاميّ.
 # - وقبل البناء فحصٌ في دقيقة: اختباراتُ السكربتين، وأنّ كلَّ رابطٍ في الوصفة موجود. فلا تُصرف ستُّ ساعاتٍ
 #   على ستّة أجهزةٍ لخطأٍ يُرى قبلها.
-# - والنشرُ من main وحده وباليد، وللمنصّات الستّ معًا: إصدارٌ اسمُه llvm-<الإصدار>، فيه حزمةٌ وبصمتُها لكلّ منصّة،
+# - والنشرُ من main وحده وباليد، وللمنصّات الستّ معًا: إصدارٌ اسمُه llvm-<version>-<revision>، فيه حزمةٌ وبصمتُها لكلّ منصّة،
 #   وشهادةُ منشأٍ من GitHub لكلّ حزمة. وهو «أرشفةٌ دائمةٌ لكلّ حزمةٍ بُنيت» (ق‑٧ §٨): تُفعَّل الإصداراتُ الثابتة
 #   في إعدادات المستودع، فلا تُعدَّل ملفّاتُ إصدارٍ نُشر، ولا يُنقل وسمُه، ولا يُعاد اسمُه إن حُذف.
 #   ولذلك يُنشأ مسودّةً، ويُتحقَّق منه، ثمّ يُنشر.
@@ -403,15 +403,15 @@ jobs:
           path: dist
           merge-multiple: true
 
-      # حزمةٌ لكلّ منصّةٍ باسمها وبالإصدار الذي في الوصفة، ومعها بصمتُها، ولا ملفَّ غيرَها.
+      # حزمةٌ لكلّ منصّةٍ باسمها وباسم الإصدار من الوصفة (الإصدارُ ومراجعةُ الوصفة)، ومعها بصمتُها، ولا ملفَّ غيرَها.
       - name: checksums
         id: sums
         working-directory: dist
         run: |
-          version=$(python3 -c 'import tomllib;print(tomllib.load(open("../tools/llvm_build/llvm_build.toml","rb"))["llvm"]["version"])')
+          release=$(PYTHONDONTWRITEBYTECODE=1 python3 -c 'import sys; sys.path.insert(0, "../tools/llvm_build"); import build_llvm as b; print(b.release_name(b.load_recipe()[0]))')
           for host in linux-x64 linux-arm64 windows-x64 windows-arm64 macos-x64 macos-arm64; do
-            echo "sad-llvm-$version-$host.tar.xz"
-            echo "sad-llvm-$version-$host.tar.xz.sha256"
+            echo "sad-llvm-$release-$host.tar.xz"
+            echo "sad-llvm-$release-$host.tar.xz.sha256"
           done | sort > "$RUNNER_TEMP/expected"
           ls | sort | diff "$RUNNER_TEMP/expected" -
           sha256sum --check --strict *.sha256
@@ -421,7 +421,7 @@ jobs:
           for f in *.tar.xz; do
             [ "$(stat -c %s "$f")" -lt 2147483648 ] || { echo "::error::$f أكبر من ٢ غيبيبايت"; exit 1; }
           done
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
 
       - uses: actions/attest@v4
         with:
@@ -432,9 +432,9 @@ jobs:
       - name: draft
         id: draft
         env:
-          VERSION: ${{ steps.sums.outputs.version }}
+          RELEASE: ${{ steps.sums.outputs.release }}
         run: |
-          tag="llvm-$VERSION"
+          tag="llvm-${RELEASE:?}"
           releases() {
             gh api "repos/$GH_REPO/releases" --paginate \
               --jq ".[] | select(.tag_name == \"$tag\") | \"\(.id) \(.draft)\""
@@ -444,7 +444,7 @@ jobs:
             if [ "$draft" = true ]; then
               gh api -X DELETE "repos/$GH_REPO/releases/$id"
             else
-              echo "::error::الإصدار $tag منشورٌ من قبل، ولا يُكتب فوقه. وإن لم يكن ثابتًا فاحذفه باليد (gh release delete $tag --cleanup-tag) ثمّ أعد التشغيل"
+              echo "::error::الإصدار $tag منشورٌ من قبل، ولا يُكتب فوقه. زد revision في [llvm] من الوصفة بطلب. وإن لم يكن ثابتًا فلك أن تحذفه باليد (gh release delete $tag --cleanup-tag) ثمّ تعيد التشغيل"
               exit 1
             fi
           done < "$RUNNER_TEMP/existing"
@@ -452,7 +452,7 @@ jobs:
           # ولا يُفهم إلّا 404 «لا وسم»: عطلُ الشبكة أو حدُّ الطلبات يُفشل الخطوة، لا يُنشئ الإصدارَ على وسمٍ قديم.
           if target=$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq .object.sha 2>"$RUNNER_TEMP/tag_err"); then
             if [ "$target" != "$GITHUB_SHA" ]; then
-              echo "::error::الوسم $tag موجودٌ على $target، والمبنيُّ $GITHUB_SHA. احذف الوسمَ باليد إن لم يكن لإصدارٍ ثابت"
+              echo "::error::الوسم $tag موجودٌ على $target، والمبنيُّ $GITHUB_SHA. زد revision في [llvm] من الوصفة بطلب، أو احذف الوسمَ باليد إن لم يكن لإصدارٍ ثابت"
               exit 1
             fi
           elif ! grep -q "HTTP 404" "$RUNNER_TEMP/tag_err"; then
@@ -463,8 +463,8 @@ jobs:
           gh release create "$tag" dist/*.tar.xz dist/SHA256SUMS \
             --draft \
             --target "$GITHUB_SHA" \
-            --title "LLVM $VERSION" \
-            --notes "حزمُ LLVM $VERSION المبنيّة بوصفة tools/llvm_build/llvm_build.toml من الإيداع $GITHUB_SHA، للمنصّات الستّ (ق‑٧). وتُنزَّل بسكربت التنزيل الواحد، ويُتحقَّق منها بـSHA256SUMS وبـgh attestation verify."
+            --title "LLVM ${RELEASE%-*}، مراجعة الوصفة ${RELEASE##*-}" \
+            --notes "حزمُ LLVM ${RELEASE%-*} المبنيّة بالمراجعة ${RELEASE##*-} من وصفة tools/llvm_build/llvm_build.toml في الإيداع $GITHUB_SHA، للمنصّات الستّ (ق‑٧). وتُنزَّل بسكربت التنزيل الواحد، ويُتحقَّق منها بـSHA256SUMS وبـgh attestation verify."
           # قائمةُ الإصدارات قد تتأخّر بعد الحذف والإنشاء، فتُقرأ ثانيةً قبل أن يُحكم بأنّها ليست مسودّةً واحدة.
           for attempt in 1 2 3 4 5; do
             releases > "$RUNNER_TEMP/created"
@@ -496,10 +496,10 @@ jobs:
       # وشهادةُ الإصدار الثابت قد تتأخّر قليلًا بعد النشر، فيُعاد التحقّقُ منها.
       - name: publish
         env:
-          VERSION: ${{ steps.sums.outputs.version }}
+          RELEASE: ${{ steps.sums.outputs.release }}
           ID: ${{ steps.draft.outputs.id }}
         run: |
-          tag="llvm-$VERSION"
+          tag="llvm-${RELEASE:?}"
           gh api -X PATCH "repos/$GH_REPO/releases/$ID" -F draft=false --jq .html_url
           # في سطرٍ وحده: إن فشل gh فشلت الخطوة برسالته، ولا يُقال «ليس ثابتًا» لإصدارٍ لم يُقرأ،
           # فيُحذف باليد إصدارٌ ثابتٌ ويضيع اسمُه.

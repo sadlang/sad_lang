@@ -75,6 +75,14 @@ def load_recipe() -> tuple[dict, bytes]:
     return tomllib.loads(raw.decode("utf-8")), raw
 
 
+def release_name(recipe: dict) -> str:
+    # اسمُ الإصدار والحزم: إصدارُ LLVM ثمّ مراجعةُ الوصفة له، فتُنشر وصفةٌ معدّلةٌ للإصدار نفسِه باسمٍ جديد.
+    revision = recipe["llvm"].get("revision")
+    if type(revision) is not int or revision < 1:
+        fail(f"revision في [llvm] من الوصفة عددٌ صحيحٌ من ١ فصاعدًا، والموجود {revision!r}")
+    return f"{recipe['llvm']['version']}-{revision}"
+
+
 def host_entry(recipe: dict, host: str) -> dict:
     hosts = recipe.get("host", {})
     if host not in hosts:
@@ -760,6 +768,7 @@ def main() -> None:
     recipe, raw = load_recipe()
     if recipe.get("schema") != 1:
         fail("صيغةُ الوصفة غيرُ معروفة")
+    release = release_name(recipe)
     if args.check_source:
         if args.host is not None:
             parser.error("--check-source يفحص المنصّاتِ كلَّها، فلا يُعطى --host")
@@ -850,7 +859,7 @@ def main() -> None:
     write_stamp(install, args.host, raw, facts)
     log(f"تمّ. التثبيت: {install}")
     if args.package:
-        package(install, f"sad-llvm-{version}-{args.host}", args.package.resolve())
+        package(install, f"sad-llvm-{release}-{args.host}", args.package.resolve())
 
 
 if __name__ == "__main__":
