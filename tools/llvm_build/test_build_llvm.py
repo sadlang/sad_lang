@@ -619,7 +619,7 @@ class Fetch(Temp):
         self.assertEqual(self.sleep.call_count, 4)
 
     def test_timeout_set(self) -> None:
-        # بلا مهلة يعلّق اتّصالٌ متوقّفٌ المهمّةَ إلى حدّها.
+        # بلا مهلة يعلّق اتّصالٌ متوقّفٌ العملَ إلى حدّه.
         real = build_llvm.urllib.request.urlopen
         seen = []
         with mock.patch.object(build_llvm.urllib.request, "urlopen",
@@ -797,7 +797,7 @@ class RecipeDigest(unittest.TestCase):
 
 
 class Deadline(unittest.TestCase):
-    # المهلةُ الداخليّة توقف الأمرَ برسالة، بدل أن يقتل التكاملُ المستمرّ المهمّة.
+    # المهلةُ الداخليّة توقف الأمرَ برسالة، بدل أن يقتل التكاملُ المستمرّ العمل.
     def test_expired_deadline_fails(self) -> None:
         stack, err = quiet()
         with stack, self.assertRaises(SystemExit):
@@ -878,7 +878,7 @@ class Deadline(unittest.TestCase):
         self.assertLess(build_llvm.time.monotonic() - started, 8)
 
     def test_interrupt_stops_group(self) -> None:
-        # وإلغاءُ المهمّة يبلغ السكربتَ وحده (KeyboardInterrupt في wait): فيُوقف المجموعةَ، ثمّ يُرفع كما هو.
+        # وإلغاءُ العمل يبلغ السكربتَ وحده (KeyboardInterrupt في wait): فيُوقف المجموعةَ، ثمّ يُرفع كما هو.
         # والانتظارُ الأوّل يُقاطَع بعد ثانيةٍ يولد فيها الحفيد.
         waits = []
 
@@ -1003,7 +1003,8 @@ WORKFLOW = HERE.parent.parent / ".github" / "workflows" / "llvm.yml"
 
 def mini_yaml(text: str):
     # قارئٌ لما في llvm.yml وحده: خرائطُ وقوائمُ خرائط بالإزاحة، وقيمٌ نصّيّة، وكتلُ «|». فـPyYAML ليس في Python
-    # الذي يشغّل هذه الاختبارات في preflight، ولا تُضاف تبعيّة. وما لا يفهمه يبقى نصًّا.
+    # الذي يشغّل هذه الاختبارات في preflight، ولا تُضاف تبعيّة. وما لا يفهمه يبقى نصًّا. والقائمةُ سطرًا سطرًا
+    # («- a») تُقرأ مزاحةً تحت مفتاحها، وفي عمود المفتاح نفسه، وكلتاهما YAML صحيح.
     lines = text.split("\n")
     pos = 0
 
@@ -1048,7 +1049,8 @@ def mini_yaml(text: str):
                 out[key] = scalar(rest)
             else:
                 skip()
-                deeper = pos < len(lines) and indent(lines[pos]) > at
+                deeper = pos < len(lines) and (indent(lines[pos]) > at or
+                                               (indent(lines[pos]) == at and lines[pos].lstrip().startswith("- ")))
                 out[key] = block(indent(lines[pos])) if deeper else None
 
     return block(0)
@@ -1328,6 +1330,189 @@ class Workflow(Temp):
                 calls = log.read_text(encoding="utf-8").splitlines()
                 self.assertIn("--key K- --ref refs/heads/main", calls[0])
                 self.assertEqual(calls[1:], [f"cache delete {i}" for i in deleted])
+
+
+def flow_list(value) -> list[str]:
+    # «[a, b]» كما يتركها mini_yaml نصًّا، و«['a']» مثلُ «[a]». والقائمةُ سطرًا سطرًا («- a») يقرؤها mini_yaml
+    # قائمةَ خرائط ({"a": None})، فتُقبل هي أيضًا، ولا يفشل الاختبارُ لتغيير الكتابة وحدها.
+    if isinstance(value, list):
+        items = [next(iter(item)) if isinstance(item, dict) and len(item) == 1 else item for item in value]
+        assert all(isinstance(item, str) for item in items), value
+        return [item.strip().strip("'\"") for item in items]
+    # وتعليقٌ في آخر السطر («[main]  # …») يتركه mini_yaml في القيمة.
+    value = re.sub(r"\s+#.*$", "", value).strip()
+    assert value.startswith("[") and value.endswith("]"), value
+    return [item.strip().strip("'\"") for item in value[1:-1].split(",") if item.strip()]
+
+
+class VerdictJob(unittest.TestCase):
+    # عملُ الحكم في llvm.yml هو الفحصُ الإلزاميّ «llvm (verdict)». وما يقرّره ci_decide.py لا ينفع إن لم يُشغَّل
+    # الحكمُ بعد فشل البناء، أو قرأ نتيجةَ عملٍ آخر، أو حمل الاسمَ الإلزاميّ في قياس، أو لم يُشغَّل في طلبٍ ما.
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.yml = mini_yaml(WORKFLOW.read_bytes().decode("utf-8"))
+        cls.job = cls.yml["jobs"]["verdict"]
+
+    def test_runs_after_any_result(self) -> None:
+        # المتخطّى يُحسب نجاحًا في حماية الفرع: فبلا always() يُتخطّى الحكمُ إن فشل البناء، فيُدمج ما فشل.
+        self.assertIn(self.job["if"].replace(" ", ""), ("always()", "${{always()}}"))
+        self.assertEqual(set(flow_list(self.job["needs"])), {"changes", "preflight", "source", "build"})
+
+    def test_reads_the_right_jobs(self) -> None:
+        env = self.job["steps"][-1]["env"]
+        want = {"RECIPE": "needs.changes.outputs.recipe", "BUILD": "needs.changes.outputs.build",
+                "REUSE": "needs.changes.outputs.reuse", "FULL": "needs.changes.outputs.full",
+                "DIGEST": "needs.changes.outputs.digest", "CHANGES": "needs.changes.result",
+                "PREFLIGHT": "needs.preflight.result", "SOURCE": "needs.source.result",
+                "BUILT": "needs.build.result"}
+        for name, expr in want.items():
+            with self.subTest(name=name):
+                self.assertEqual(env[name].replace(" ", ""), "${{" + expr + "}}")
+        self.assertIn("ci_decide.py verdict", self.job["steps"][-1]["run"])
+        # وما يكتبه عملُ changes هو ما يقرؤه الحكم.
+        outputs = self.yml["jobs"]["changes"]["outputs"]
+        for key in ("recipe", "build", "reuse", "full", "digest"):
+            self.assertEqual(outputs[key].replace(" ", ""), "${{steps.c.outputs." + key + "}}")
+        # ولا يكتب في GITHUB_OUTPUT إلّا ما أخرجه ci_decide.py والمصفوفة: فسطرٌ يُضاف بعدهما يغلب ما قبله.
+        changes = self.yml["jobs"]["changes"]
+        step = changes["steps"][-1]
+        self.assertEqual(step.get("id"), "c")
+        # وقبل القرار إخراجُ الشفرة وحده، فلا خطوةَ تغيّر ci_decide.py أو تكتب في GITHUB_ENV أو GITHUB_PATH.
+        # ومدخلاتُه هذه وحدها، كلٌّ من موضعه: فـEVENT ثابتًا pull_request يجعل التشغيلَ اليدويّ حكمًا ناجحًا بلا بناء
+        # على رأس الفرع، وBASH_ENV أو PATH يبدّلان ما يُشغَّل.
+        self.assertEqual(len(changes["steps"]), 2)
+        self.assertTrue(changes["steps"][0]["uses"].startswith("actions/checkout@"))
+        self.assertNotIn("env", changes)
+        want = {"EVENT": "github.event_name", "ACTION": "github.event.action", "LABEL": "github.event.label.name",
+                "LABELED": "contains(github.event.pull_request.labels.*.name,'llvm-build')",
+                "HOSTS": "inputs.hosts", "PUBLISH": "inputs.publish", "REF": "github.ref",
+                "SHA": "github.event.pull_request.head.sha||github.sha", "BEFORE": "github.event.before",
+                "GH_TOKEN": "github.token", "GH_REPO": "github.repository"}
+        self.assertEqual(set(step["env"]), set(want) | {"PYTHONDONTWRITEBYTECODE"})
+        for name, expr in want.items():
+            with self.subTest(name=name):
+                self.assertEqual(step["env"][name].replace(" ", ""), "${{" + expr + "}}")
+        run = [line.strip() for line in step["run"].strip().splitlines()]
+        self.assertEqual(run, ['DECISION="$RUNNER_TEMP/decision" python3 tools/llvm_build/ci_decide.py changes',
+                               'matrix=$(python3 tools/llvm_build/hosts_matrix.py)',
+                               '{ cat "$RUNNER_TEMP/decision"; echo "matrix=$matrix"; } >> "$GITHUB_OUTPUT"',
+                               'echo "matrix=$matrix"'])
+
+    def test_no_other_job_named_verdict(self) -> None:
+        # الحمايةُ تأخذ أحدثَ فحصٍ بالاسم من أيّ سير عمل: فلا يحمل الاسمَ عملٌ غيرُ هذا، فيكتبَ نجاحًا فوق حكمٍ فاشل.
+        # والامتدادان yml وyaml كلاهما سيرُ عملٍ في GitHub.
+        for path in sorted([*WORKFLOW.parent.glob("*.yml"), *WORKFLOW.parent.glob("*.yaml")]):
+            for key, job in mini_yaml(path.read_bytes().decode("utf-8"))["jobs"].items():
+                if (path.name, key) == (WORKFLOW.name, "verdict"):
+                    continue
+                with self.subTest(file=path.name, job=key):
+                    name = job.get("name") or key
+                    # بلا حالة الأحرف، فلا يُستعمل الفرقُ فيها اسمًا آخرَ للاسم نفسه.
+                    self.assertNotIn("verdict", name.lower())
+                    # واسمٌ يُبنى بتعبيرٍ قد يعطي «llvm (verdict)» ولا يكتبه نصًّا (format، أو مصفوفة): فلا تعبيرَ في اسمٍ
+                    # إلّا تعبيرا البوّابة والبناء، وكلاهما مثبَّتٌ في اختبار.
+                    pinned = (path.name, key) in {("gate.yml", "gate"), (WORKFLOW.name, "build")}
+                    if "${{" in name:
+                        self.assertTrue(pinned)
+                    # وGitHub يُلحق قيمَ المصفوفة باسم الفحص إن لم يكن في الاسم تعبيرُ مصفوفة: فعملٌ اسمُه llvm
+                    # ومصفوفتُه [verdict] فحصُه «llvm (verdict)». فلا مصفوفةَ إلّا في العملين المثبَّتين.
+                    if not pinned:
+                        self.assertNotIn("matrix", job.get("strategy") or {})
+        # وتعبيرُ عمل البناء اسمُ المنصّة، والمنصّاتُ ثابتةٌ في hosts_matrix.py، فلا منصّةَ اسمُها verdict.
+        self.assertEqual(mini_yaml(WORKFLOW.read_bytes().decode("utf-8"))["jobs"]["build"]["name"],
+                         "llvm (${{ matrix.host }})")
+        self.assertFalse(any("verdict" in host.lower() for host in hosts_matrix.RUNNERS))
+
+    def test_cannot_pass_by_itself(self) -> None:
+        # حكمٌ يُخفي فشلَ ci_decide.py ينجح، والناجحُ يُدمج: فلا continue-on-error، ولا شرطَ على الخطوة (المتخطّاةُ
+        # تُنجح العمل)، ولا أمرَ بعد ci_decide.py ولا «||» يبدّل رمزَ خروجه. وshell: bash في GitHub هو -eo pipefail.
+        step = self.job["steps"][-1]
+        # وقبله إخراجُ الشفرة وحده، فلا خطوةَ تغيّر ci_decide.py أو تكتب في GITHUB_ENV أو GITHUB_PATH.
+        self.assertEqual(len(self.job["steps"]), 2)
+        self.assertTrue(self.job["steps"][0]["uses"].startswith("actions/checkout@"))
+        self.assertNotIn("run", self.job["steps"][0])
+        self.assertNotIn("env", self.job)
+        self.assertNotIn("defaults", self.job)
+        self.assertNotIn("continue-on-error", self.job)
+        for s in self.job["steps"]:
+            self.assertNotIn("continue-on-error", s)
+        self.assertNotIn("if", step)
+        self.assertEqual(step.get("shell"), "bash")
+        lines = [line.strip() for line in step["run"].strip().splitlines()]
+        self.assertEqual(lines[-1], "python3 tools/llvm_build/ci_decide.py verdict")
+        self.assertFalse(any("||" in line or re.search(r"\bexit\b(?!-)", line) for line in lines), lines)
+        # وما قبله طباعةٌ وحدها، فلا يُعرَّف python3 ولا يُغيَّر PATH ولا يُشغَّل أمرٌ آخر.
+        for line in lines[:-1]:
+            self.assertTrue(line.startswith("echo ") and not re.search(r"[;&|`<>]|\$\(", line), line)
+        # ويسأل عن حكمٍ سابقٍ على رأس الطلب، لا على إيداع الدمج، وبإذن قراءة الفحوص.
+        self.assertEqual(self.job["permissions"], {"contents": "read", "checks": "read", "actions": "read"})
+        env = step["env"]
+        want = {"SHA": "github.event.pull_request.head.sha||github.sha", "BEFORE": "github.event.before",
+                "GH_TOKEN": "github.token", "GH_REPO": "github.repository"}
+        for name, expr in want.items():
+            with self.subTest(name=name):
+                self.assertEqual(env[name].replace(" ", ""), "${{" + expr + "}}")
+        # ولا متغيّرَ غيرُ ما يقرؤه: فـBASH_ENV يُقرأ قبل السطر الأوّل فيعرّف python3 دالّةً تنجح.
+        reads = {"RECIPE", "BUILD", "REUSE", "FULL", "DIGEST", "CHANGES", "PREFLIGHT", "SOURCE", "BUILT"}
+        self.assertEqual(set(env), reads | set(want) | {"PYTHONDONTWRITEBYTECODE"})
+
+    def test_name(self) -> None:
+        # في طلب الدمج الاسمُ اسمُ الحكم دائمًا، ولو فشل عملُ changes (full فارغ). وفي التشغيل اليدويّ اسمُ الحكم
+        # للمنصّات الستّ وحدها، وما سواه قياس، ولو فشل changes لخطأٍ في hosts.
+        cases = [("pull_request", "true", "llvm (verdict)"), ("pull_request", "", "llvm (verdict)"),
+                 ("pull_request", "false", "llvm (verdict)"), ("workflow_dispatch", "true", "llvm (verdict)"),
+                 ("workflow_dispatch", "false", "llvm (measure)"), ("workflow_dispatch", "", "llvm (measure)")]
+        for event, full, want in cases:
+            with self.subTest(event=event, full=full):
+                ctx = {"github.event_name": event, "needs.changes.outputs.full": full}
+                self.assertEqual(gh_text(self.job["name"], ctx), want)
+
+    def test_every_pull_request_to_main(self) -> None:
+        # بلا paths، فيُحكم على كلّ طلب. وعلى طلبٍ هدفُه main وحده، فلا يبقى حكمٌ بالفرق عن فرعٍ آخر بعد تغيير
+        # الهدف. وكلُّ حدثٍ يغيّر الرأسَ أو الوسمَ يعيد الحكم.
+        # ولا يُشغَّل إلّا بطلب الدمج وباليد: فاسمُ الحكم يفرّق بينهما وحدهما، وci_decide.py يرفض غيرَهما.
+        self.assertEqual(set(self.yml["on"]), {"pull_request", "workflow_dispatch"})
+        pull = self.yml["on"]["pull_request"]
+        self.assertNotIn("paths", pull)
+        self.assertNotIn("paths-ignore", pull)
+        self.assertEqual(flow_list(pull["branches"]), ["main"])
+        # ونوعٌ جديدٌ كـedited يدخل مجموعةَ concurrency نفسها، فيلغي بناءً جاريًا: فلا يُضاف إلّا بقرار.
+        self.assertEqual(set(flow_list(pull["types"])), {"opened", "synchronize", "reopened", "labeled", "unlabeled"})
+
+    def test_gate_every_pull_request_to_main(self) -> None:
+        # والبوّابةُ مثلُه: أدواتُها من الفرع الأساسيّ، فطلبٌ هدفُه فرعٌ آخر يُفحص بأدوات ذلك الفرع.
+        gate = mini_yaml((WORKFLOW.parent / "gate.yml").read_bytes().decode("utf-8"))
+        pull = gate["on"]["pull_request"]
+        self.assertNotIn("paths", pull)
+        self.assertNotIn("paths-ignore", pull)
+        self.assertEqual(flow_list(pull["branches"]), ["main"])
+        # وأحداثُه ما يعطيه GitHub بلا types (opened وsynchronize وreopened): فنوعٌ يُنقص يترك رأسًا بلا فحوص،
+        # ونوعٌ يُزاد (edited) يعيد الفحصَ بلا داعٍ. فلا يُغيَّر إلّا بقرار.
+        self.assertNotIn("types", pull)
+
+    def test_gate_name_and_tools(self) -> None:
+        # «gate (…)» فحصٌ إلزاميّ، فلا يحمله إلّا طلبُ الدمج والدفعُ إلى main. فالتشغيلُ اليدويّ يأخذ أدواتِ الفرض
+        # من الإيداع نفسه (لا base_ref فيه)، فلو حمل الاسمَ لكتب على رأس طلبٍ نجاحًا بأدواتٍ أضعفها الطلب.
+        gate = mini_yaml((WORKFLOW.parent / "gate.yml").read_bytes().decode("utf-8"))["jobs"]["gate"]
+        # لكلّ مدخلٍ في المصفوفة بقيمه هو، فلا يعطي الاسمُ «llvm» لمدخلٍ منصّتُه verdict. والمنصّاتُ الستّ نفسُها.
+        include = gate["strategy"]["matrix"]["include"]
+        self.assertEqual(sorted(entry["platform"] for entry in include), sorted(hosts_matrix.RUNNERS))
+        for entry in include:
+            ctx = {f"matrix.{key}": value for key, value in entry.items()}
+            for event, name, runner in (("pull_request", "gate", "runner"), ("push", "gate", "runner"),
+                                        ("schedule", "latest", "latest"), ("workflow_dispatch", "latest", "latest")):
+                with self.subTest(platform=entry["platform"], event=event):
+                    ctx["github.event_name"] = event
+                    self.assertEqual(gh_text(gate["name"], ctx), f"{name} ({entry['platform']})")
+                    self.assertEqual(gh_text(gate["runs-on"], ctx), entry[runner])
+        # وأدواتُ الفرض من الفرع الأساسيّ في الطلب (القاعدة ٨١)، وكلُّ فحصٍ يشغّلها منه.
+        base = [s for s in gate["steps"] if (s.get("with") or {}).get("path") == "_base"]
+        self.assertEqual(len(base), 1)
+        self.assertEqual(base[0]["with"]["ref"].replace(" ", ""), "${{github.base_ref||github.sha}}")
+        runs = [s["run"] for s in gate["steps"] if "tools/checks/check.py" in s.get("run", "")]
+        self.assertTrue(runs)
+        for run in runs:
+            self.assertTrue(run.startswith("python _base/tools/checks/check.py "), run)
 
 
 class HostsMatrix(unittest.TestCase):
@@ -2113,8 +2298,11 @@ class DecideVerdict(unittest.TestCase):
             # القياسُ لبعض المنصّات ينجح بنجاح بنائه، ولا يكتب بصمةً لم تُبنَ على المنصّات الستّ.
             ({**self.BUILT, "FULL": "false"}, [], (True, False)),
             ({**self.BUILT, "FULL": "false", "BUILT": "failure"}, [], (False, False)),
-            # ولا يُفهم مخرجُ full فارغًا «المنصّاتُ الستّ».
-            ({**self.BUILT, "FULL": ""}, [], (True, False)),
+            # ومخرجُ full فارغٌ أو غريب لا يُفهم «المنصّاتُ الستّ» ولا «قياس»: فيفشل، باسم الحكم في طلب الدمج
+            # وباسم القياس في التشغيل اليدويّ.
+            ({**self.BUILT, "FULL": ""}, [], (False, False)),
+            ({**self.BUILT, "FULL": "True"}, [], (False, False)),
+            ({**self.BUILT, "FULL": "", "REUSE": "true", "BUILD": "false"}, ["d1"], (False, False)),
         ]
         for env, prior, want in cases:
             with self.subTest(env=env, prior=prior):

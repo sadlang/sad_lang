@@ -111,7 +111,7 @@ def decide_changes(env: dict[str, str], files: list[str] | None, same_toml: bool
         raise Refused("hosts فارغ: اكتب all، أو أسماءَ منصّاتٍ مفصولةً بفاصلة")
     full = full_hosts(hosts)
     if env.get("PUBLISH") == "true" and (not full or env.get("REF") != "refs/heads/main"):
-        raise Refused(f"النشرُ من main وحده وللمنصّات الستّ (hosts=all)، والمطلوب hosts={hosts} من {env.get('REF')}")
+        raise Refused(f"النشرُ من main وحده وللمنصّات الستّ (hosts=all، أو أسماؤها الستّة كلُّها)، والمطلوب hosts={hosts} من {env.get('REF')}")
     return {"recipe": "true", "build": "true", "reuse": "false", "full": str(full).lower(), "changed": ""}
 
 
@@ -124,7 +124,10 @@ def decide_verdict(env: dict[str, str], prior_digests: list[str]) -> tuple[bool,
         return False, f"مخرجُ recipe من عمل changes «{recipe}»، لا true ولا false", False
     if recipe == "false":
         return True, "لم تتغيّر الوصفة", False
-    full = env.get("FULL") == "true"
+    full = env.get("FULL")
+    if full not in ("true", "false"):
+        return False, f"مخرجُ full من عمل changes «{full}»، لا true ولا false", False
+    full = full == "true"
     digest = env.get("DIGEST", "")
     if not digest:
         return False, "لا بصمةَ للوصفة من عمل changes", False
