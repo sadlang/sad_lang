@@ -6,13 +6,16 @@
 #   python tools/llvm_build/fetch_llvm.py --dest C:\llvm
 #   python tools/llvm_build/fetch_llvm.py --dest ~/llvm --host linux-arm64
 #   python tools/llvm_build/fetch_llvm.py --dest ~/llvm --archive sad-llvm-23.1.3-1-linux-x64.tar.xz   (بلا إنترنت)
+#   python tools/llvm_build/fetch_llvm.py --dest ~/llvm --verify   (ويُفحص المفكوكُ بفحوص البناء، كما في البوّابة)
 #
 # البصمةُ في [package] من llvm_build.toml هي الفحصُ الإلزاميّ. والتحقّقُ من شهادة المنشأ إضافيّ لمن عنده gh:
 #   gh attestation verify sad-llvm-23.1.3-1-linux-x64.tar.xz -R sadlang/sad_lang
 
 import argparse
 import ctypes
+import os
 import platform
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -63,6 +66,37 @@ def this_host() -> str:
     return f"{system}-{arch}"
 
 
+IS_WINDOWS = os.name == "nt"
+# أقصى المسار على Windows ما لم تُفعَّل المساراتُ الطويلة: ٢٥٩ للملفّ بلا المحرف الصفريّ، والمجلّدُ أقصرُ منه
+# باثني عشر (٢٤٧)، فهو العتبة.
+MAX_PATH = 259
+MAX_DIR = MAX_PATH - 12
+
+
+def long_paths_enabled() -> bool:
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\FileSystem") as key:
+            return winreg.QueryValueEx(key, "LongPathsEnabled")[0] == 1
+    except OSError:
+        return False
+
+
+def path_too_long(error: OSError) -> bool:
+    # فكٌّ فشل لأنّ مسارَ ملفٍّ في الحزمة تحت المجلّد المختار تجاوز حدَّ Windows. وفي الحزمة مساراتٌ عميقة
+    # (include/llvm/ExecutionEngine/Orc/TargetProcess/...)، فيتجاوزه مجلّدٌ طويل.
+    return (IS_WINDOWS and isinstance(error, FileNotFoundError) and len(str(error.filename or "")) > MAX_DIR
+            and not long_paths_enabled())
+
+
+def too_long(dest: Path, archive: Path | None = None) -> None:
+    command = f"  python tools/llvm_build/fetch_llvm.py --dest C:\\llvm"
+    recipe_tools.fail(f"مسارٌ تحت {dest} يتجاوز حدَّ Windows، والمساراتُ الطويلة معطّلةٌ فيه. "
+                      "اختر مجلّدًا قصيرًا بحروفٍ لاتينيّة" +
+                      (f". والحزمةُ منزَّلةٌ فلا تُنزَّل ثانية:\n{command} --archive {archive}" if archive
+                       else f":\n{command}"))
+
+
 def main() -> None:
     sys.stdout.reconfigure(encoding="utf-8")
     sys.stderr.reconfigure(encoding="utf-8")
@@ -70,6 +104,8 @@ def main() -> None:
     parser.add_argument("--dest", required=True, type=Path, help="المجلّدُ الذي تُفكّ فيه الحزمة")
     parser.add_argument("--host", choices=recipe_tools.HOSTS, help="المنصّة (الافتراضيّ: هذا الجهاز)")
     parser.add_argument("--archive", type=Path, help="حزمةٌ منزَّلةٌ من قبل، فلا تنزيل")
+    parser.add_argument("--verify", action="store_true",
+                        help="يُفحص المفكوكُ بفحوص البناء نفسِها، على منصّته (llvm-config ومكتباتُ الكاشفات وglibc)")
     args = parser.parse_args()
 
     recipe, _ = recipe_tools.load_recipe()
@@ -80,19 +116,33 @@ def main() -> None:
     if not sha256:
         recipe_tools.fail(f"لم تُنشر حزمةُ {host} للإصدار llvm-{release} بعد، فلا بصمةَ لها في [package] من الوصفة")
 
-    dest = args.dest.expanduser().resolve()
+    # abspath لا resolve: مجلّدٌ قصيرٌ بـsubst أو بوصلةٍ يبقى قصيرًا.
+    dest = Path(os.path.abspath(args.dest.expanduser()))
     if (dest / name).exists():
         recipe_tools.fail(f"الحزمةُ مفكوكةٌ من قبل: {dest / name}")
     if args.archive:
-        archive = args.archive.resolve()
+        archive = Path(os.path.abspath(args.archive))
         actual = recipe_tools.sha256_of(archive)
         if actual != sha256:
             recipe_tools.fail(f"بصمةُ {archive.name} لا تطابق الوصفة:\n  المتوقَّع {sha256}\n  الموجود   {actual}")
     else:
         url = f"{REPO}/releases/download/llvm-{release}/{name}.tar.xz"
+        partial = dest / f"dl-{release}" / f"{name}.tar.xz.part"
+        if IS_WINDOWS and len(str(partial)) > MAX_PATH and not long_paths_enabled():
+            too_long(dest)
         archive = recipe_tools.fetch(url, sha256, dest / f"dl-{release}")
     # المجلّدُ في الحزمة باسمها المنشور، وإن أُعيدت تسميةُ الملفّ المنقول بلا إنترنت.
-    root = recipe_tools.extract(archive, dest, lambda rel: True, root_name=name)
+    try:
+        root = recipe_tools.extract(archive, dest, lambda rel: True, root_name=name)
+    except OSError as error:
+        if not path_too_long(error):
+            raise
+        # الفكُّ الناقصُ غيغابايتات، ولن يُعاد في هذا المجلّد.
+        shutil.rmtree(dest / f"{name}.partial", ignore_errors=True)
+        too_long(dest, archive)
+    if args.verify:
+        # ما فحصه البناءُ على جهازه قبل الحزم، يُفحص هنا بعد التنزيل والفكّ على جهازٍ آخر.
+        recipe_tools.verify(recipe, recipe_tools.host_entry(recipe, host), root)
     recipe_tools.log(f"تمّ. LLVM {recipe['llvm']['version']} في {root}، وllvm-config في {root / 'bin'}")
 
 

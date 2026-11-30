@@ -17,6 +17,7 @@ import tarfile
 import tempfile
 import textwrap
 import threading
+import types
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -264,6 +265,11 @@ class Recipe(unittest.TestCase):
         self.assertEqual(got, ["A_TOOL_X_BUILD", "A_TOOL_Y_BUILD", "A_TOOL_Z_BUILD", "B_TOOL_W_BUILD"])
 
     def test_packages(self) -> None:
+        # النشرُ للمنصّات الستّ معًا أو لا نشر، فمنصّةٌ ناقصةٌ في [package] تقول لصاحبها «لم تُنشر» كذبًا.
+        self.assertIn(set(self.recipe.get("package", {})), (set(), set(build_llvm.HOSTS)))
+        # بصمةٌ منسوخةٌ لمنصّتين: لا تطابق حزمةُ إحداهما.
+        values = list(self.recipe.get("package", {}).values())
+        self.assertEqual(len(set(values)), len(values))
         for host, sha in self.recipe.get("package", {}).items():
             self.assertIn(host, build_llvm.HOSTS)
             self.assertRegex(sha, SHA256, host)
@@ -760,6 +766,22 @@ class FetchOffline(Temp):
         # مرّةً ثانيةً يرفض: لا يكتب فوق حزمةٍ مفكوكة.
         self.fails(self.main, "--dest", str(dest), "--host", "linux-x64", "--archive", str(self.archive))
 
+    def test_verify_after_extract(self) -> None:
+        # --verify: فحوصُ البناء على المفكوك، بوصفة منصّته هو. وبلاه لا تُشغَّل.
+        name = self.name.replace("linux-x64", "macos-arm64")
+        install = self.tmp / "install-mac"
+        (install / "bin").mkdir(parents=True)
+        (install / "bin" / "llvm-config").write_bytes(b"x")
+        build_llvm.package(install, name, self.tmp / "dist")
+        archive = self.tmp / "dist" / f"{name}.tar.xz"
+        self.recipe["package"]["macos-arm64"] = build_llvm.sha256_of(archive)
+        dest = self.tmp / "dest"
+        with mock.patch.object(fetch_llvm.recipe_tools, "verify") as verify:
+            self.main("--dest", str(dest), "--host", "macos-arm64", "--archive", str(archive), "--verify")
+            self.assertEqual(verify.call_args.args, (self.recipe, self.recipe["host"]["macos-arm64"], dest / name))
+            self.main("--dest", str(self.tmp / "other"), "--host", "macos-arm64", "--archive", str(archive))
+            self.assertEqual(verify.call_count, 1)
+
     def test_rejects_wrong_archive(self) -> None:
         self.recipe["package"]["linux-x64"] = "0" * 64
         self.fails(self.main, "--dest", str(self.tmp / "dest"), "--host", "linux-x64",
@@ -777,6 +799,93 @@ class FetchOffline(Temp):
     def test_unpublished_host(self) -> None:
         self.fails(self.main, "--dest", str(self.tmp / "dest"), "--host", "macos-x64",
                    "--archive", str(self.archive), want="macos-x64")
+
+    def test_long_path_on_windows(self) -> None:
+        # مسارٌ تجاوز حدَّ Windows: رسالةٌ بمجلّدٍ قصيرٍ والحزمةِ المنزَّلة، لا خطأُ Python بالإنجليزيّة.
+        long = "C:\\" + "a\\" * 140 + "x.h"
+        dest = self.tmp / "dest"
+        (dest / f"{self.name}.partial").mkdir(parents=True)
+        with mock.patch.object(fetch_llvm, "IS_WINDOWS", True), \
+             mock.patch.object(fetch_llvm, "long_paths_enabled", return_value=False), \
+             mock.patch.object(fetch_llvm.recipe_tools, "extract", side_effect=FileNotFoundError(2, "x", long)):
+            self.fails(self.main, "--dest", str(dest), "--host", "linux-x64", "--archive", str(self.archive),
+                       want=f"--archive {os.path.abspath(self.archive)}")
+            self.assertFalse((dest / f"{self.name}.partial").exists())
+            # وفي طريق التنزيل، طريقِ المتطوّع: الحزمةُ التي نزّلها السكربت.
+            with mock.patch.object(fetch_llvm.recipe_tools, "fetch", return_value=self.archive):
+                self.fails(self.main, "--dest", str(dest), "--host", "linux-x64", want=f"--archive {self.archive}")
+            # وامتلاءُ القرص في مسارٍ عميقٍ ليس طولًا.
+            with mock.patch.object(fetch_llvm.recipe_tools, "extract", side_effect=OSError(28, "x", long)):
+                with self.assertRaises(OSError):
+                    self.main("--dest", str(dest), "--host", "linux-x64", "--archive", str(self.archive))
+            # ومجلّدٌ بين ٢٤٨ و٢٥٩: Windows يقف عنده قبل الملفّ.
+            with mock.patch.object(fetch_llvm.recipe_tools, "extract",
+                                   side_effect=FileNotFoundError(2, "x", "C:\\" + "a" * 250)):
+                self.fails(self.main, "--dest", str(dest), "--host", "linux-x64", "--archive", str(self.archive),
+                           want="--archive")
+            # وغيرُه يمرّ كما هو: مسارٌ قصير، أو المساراتُ الطويلة مفعّلة.
+            with mock.patch.object(fetch_llvm.recipe_tools, "extract", side_effect=FileNotFoundError(2, "x", "C:\\a")):
+                with self.assertRaises(FileNotFoundError):
+                    self.main("--dest", str(dest), "--host", "linux-x64", "--archive", str(self.archive))
+            with mock.patch.object(fetch_llvm, "long_paths_enabled", return_value=True):
+                with self.assertRaises(FileNotFoundError):
+                    self.main("--dest", str(dest), "--host", "linux-x64", "--archive", str(self.archive))
+
+    def test_long_download_path_before_download(self) -> None:
+        # مسارُ التنزيل نفسُه يتجاوز الحدّ: يُقال قبل التنزيل، ولا يُنزَّل شيء.
+        dest = self.tmp / ("d" * 220)
+        with mock.patch.object(fetch_llvm, "IS_WINDOWS", True), \
+             mock.patch.object(fetch_llvm, "long_paths_enabled", return_value=False), \
+             mock.patch.object(fetch_llvm.recipe_tools, "fetch") as fetch:
+            self.fails(self.main, "--dest", str(dest), "--host", "linux-x64", want="--dest C:\\llvm")
+            self.assertFalse(fetch.called)
+            # والمساراتُ الطويلة مفعّلةً يُنزَّل.
+            fetch.side_effect = RuntimeError("stop")
+            with mock.patch.object(fetch_llvm, "long_paths_enabled", return_value=True):
+                with self.assertRaises(RuntimeError):
+                    self.main("--dest", str(dest), "--host", "linux-x64")
+
+    def test_long_paths_enabled_reads_registry(self) -> None:
+        opened = []
+
+        class Key:
+            def __init__(self, value):
+                self.value = value
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake(value):
+            def open_key(root, path):
+                opened.append((root, path))
+                if isinstance(value, Exception):
+                    raise value
+                return Key(value)
+
+            def query(key, name):
+                self.assertEqual(name, "LongPathsEnabled")
+                return key.value, 4
+            return types.SimpleNamespace(HKEY_LOCAL_MACHINE="HKLM", OpenKey=open_key, QueryValueEx=query)
+
+        for value, want in ((1, True), (0, False), (FileNotFoundError(2, "x"), False)):
+            with self.subTest(value=value), mock.patch.dict(sys.modules, {"winreg": fake(value)}):
+                self.assertEqual(fetch_llvm.long_paths_enabled(), want)
+        self.assertEqual(opened[0], ("HKLM", r"SYSTEM\CurrentControlSet\Control\FileSystem"))
+
+    def test_path_too_long_bounds(self) -> None:
+        # المجلّدُ يقف عند ٢٤٧، فما فوقه طويل، وما دونه خطأٌ آخر. وعلى غير Windows لا طولَ يُشكى منه.
+        def error(length):
+            return FileNotFoundError(2, "x", "C:\\" + "a" * (length - 3))
+
+        with mock.patch.object(fetch_llvm, "long_paths_enabled", return_value=False):
+            with mock.patch.object(fetch_llvm, "IS_WINDOWS", True):
+                self.assertFalse(fetch_llvm.path_too_long(error(247)))
+                self.assertTrue(fetch_llvm.path_too_long(error(248)))
+            with mock.patch.object(fetch_llvm, "IS_WINDOWS", False):
+                self.assertFalse(fetch_llvm.path_too_long(error(300)))
 
     def test_download_url_has_revision(self) -> None:
         # التنزيلُ من إصدار llvm-<version>-<revision>، والحزمةُ باسمه.
@@ -1521,6 +1630,47 @@ class VerdictJob(unittest.TestCase):
         # وأحداثُه ما يعطيه GitHub بلا types (opened وsynchronize وreopened): فنوعٌ يُنقص يترك رأسًا بلا فحوص،
         # ونوعٌ يُزاد (edited) يعيد الفحصَ بلا داعٍ. فلا يُغيَّر إلّا بقرار.
         self.assertNotIn("types", pull)
+
+    def test_gate_checks_published_package(self) -> None:
+        # البوّابةُ تفحص حزمةَ منصّتها المنشورة: تقرأ بصمتَها، وتتخطّى بلاها، وتتحقّق أنّ السكربتَ يعرف المنصّة،
+        # ثمّ تنزّلها وتفحصها بـ--verify. ولا خطوةَ فيها يُتجاوز فشلُها.
+        gate = mini_yaml((WORKFLOW.parent / "gate.yml").read_bytes().decode("utf-8"))["jobs"]["gate"]
+        steps = gate["steps"]
+        names = [step.get("name") for step in steps]
+        digest, package = steps[names.index("llvm package digest")], steps[names.index("llvm package")]
+        self.assertLess(names.index("llvm package digest"), names.index("llvm package"))
+        self.assertEqual(digest.get("id"), "llvm")
+        self.assertNotIn("if", digest)
+        # سطرُ البصمة يُشغَّل على الوصفة الحقيقيّة: لكلّ منصّةٍ بصمتُها في [package].
+        recipe = build_llvm.load_recipe()[0]
+        line = digest["run"].split("$(", 1)[1].split(")\n", 1)[0].replace("\\\n", " ")
+        code = re.search(r"-c '([^']*)'", line).group(1)
+        for host in build_llvm.HOSTS:
+            with self.subTest(host=host):
+                out = subprocess.run([sys.executable, "-c", code, str(build_llvm.RECIPE), host],
+                                     capture_output=True, text=True, check=True).stdout.strip()
+                self.assertEqual(out, recipe.get("package", {}).get(host, ""))
+        with tempfile.TemporaryDirectory() as tmp:
+            empty = Path(tmp) / "llvm_build.toml"
+            empty.write_bytes(b"[llvm]\nversion = \"1\"\n\n[package]\n")
+            out = subprocess.run([sys.executable, "-c", code, str(empty), "linux-x64"],
+                                 capture_output=True, text=True, check=True).stdout
+        self.assertEqual(out, "\n")
+        self.assertIn('"${{ matrix.platform }}"', line)
+        self.assertIn('echo "sha=$sha" >> "$GITHUB_OUTPUT"', digest["run"])
+        # بلا بصمةٍ تُتخطّى، وببصمةٍ تعمل.
+        self.assertFalse(gh_eval(package["if"], {"steps.llvm.outputs.sha": ""}))
+        self.assertTrue(gh_eval(package["if"], {"steps.llvm.outputs.sha": "a" * 64}))
+        run = package["run"]
+        self.assertIn("fetch_llvm.this_host()", run)
+        self.assertIn('if [ "$host" != "${{ matrix.platform }}" ]; then', run)
+        self.assertIn("exit 1", run)
+        self.assertTrue(run.endswith('python tools/llvm_build/fetch_llvm.py --dest "$RUNNER_TEMP/llvm" --verify '
+                                     '&& rm -rf "$RUNNER_TEMP/llvm"\n'), run)
+        for step in steps:
+            with self.subTest(step=step.get("name") or step.get("uses")):
+                self.assertNotIn("continue-on-error", step)
+        self.assertNotIn("continue-on-error", gate)
 
     def test_gate_name_and_tools(self) -> None:
         # «gate (…)» فحصٌ إلزاميّ، فلا يحمله إلّا طلبُ الدمج والدفعُ إلى main. فالتشغيلُ اليدويّ يأخذ أدواتِ الفرض
@@ -2552,9 +2702,13 @@ class CiDecideMain(Temp):
         decision = self.tmp / "decision"
         decision.unlink(missing_ok=True)
         with mock.patch.object(ci_decide, "changed_files", return_value=["tools/llvm_build/build_llvm.py"]), \
-             mock.patch.object(ci_decide, "build_digest", return_value="d1"):
+             mock.patch.object(ci_decide, "build_digest", return_value="d1"), \
+             mock.patch.object(ci_decide, "check_package") as check:
             code, out = self.main("changes", {**PR, "GH_REPO": "o/r", "SHA": "s", "BEFORE": "b", **env,
                                               "DECISION": str(decision)}, prior)
+        # طلبٌ غيّر الوصفة: يُفحص [package] فيه بين أبيه الأوّل ورأسه، والتشغيلُ باليد لا يُفحص.
+        pull_request = env.get("EVENT", PR["EVENT"]) == "pull_request"
+        self.assertEqual(check.call_args_list, [mock.call("HEAD^1", "HEAD")] if pull_request else [])
         raw = decision.read_bytes() if decision.exists() else b""
         # ملفُّ المخرجات يُضاف إلى GITHUB_OUTPUT كما هو: key=value في كلّ سطرٍ بـLF، فلا يصير true «true\r».
         self.assertNotIn(b"\r", raw)
@@ -2640,6 +2794,61 @@ class CiDecideInRepo(GitRepo):
         self.commit(b"[llvm]\nversion = \"1\"\n\n[package]\nlinux-x64 = \"" + b"a" * 64 + b"\"\n")
         self.assertEqual(self.outputs(), {"recipe": "false", "build": "false", "reuse": "false", "full": "true",
                                           "digest": ""})
+
+    def test_new_release_name_empties_package(self) -> None:
+        # بصماتُ [package] لحزم اسم الإصدار الذي نُشر: طلبٌ يغيّر الاسمَ يُفرغه، وتغييرٌ لا يمسّ الاسمَ يُبقيها.
+        sha = b"a" * 64
+        published = b"[llvm]\nversion = \"1\"\nrevision = 1\n\n[package]\nlinux-x64 = \"" + sha + b"\"\n"
+        self.commit(published)
+        cases = {
+            "comment": (b"# c\n" + published, 0),
+            "bumped, emptied": (b"[llvm]\nversion = \"1\"\nrevision = 2\n\n[package]\n", 0),
+            "new version, emptied": (b"[llvm]\nversion = \"2\"\nrevision = 1\n\n[package]\n", 0),
+            "bumped, kept": (published.replace(b"revision = 1", b"revision = 2"), 1),
+            "new version, kept": (published.replace(b"version = \"1\"", b"version = \"2\""), 1),
+        }
+        for case, (recipe, code) in cases.items():
+            with self.subTest(case=case):
+                self.commit(recipe)
+                result, values = self.run_changes()
+                self.assertEqual(result.returncode, code, result.stdout)
+                if code:
+                    self.assertIn("أفرغه", result.stdout)
+                    self.assertIn("llvm-1-1", result.stdout)
+                else:
+                    self.assertEqual(values["recipe"], "true")
+                self.git("reset", "-q", "--hard", "HEAD^1")
+        # وتغييرُ [package] وحده يمرّ: ليس تغييرًا في الوصفة.
+        self.commit(published.replace(sha, b"b" * 64))
+        self.assertEqual(self.outputs()["recipe"], "false")
+
+    def test_package_rule_edges(self) -> None:
+        sha = b"a" * 64
+        filled = b"[llvm]\nversion = \"1\"\nrevision = 1\n\n[package]\nlinux-x64 = \"" + sha + b"\"\n"
+        empty = b"[llvm]\nversion = \"1\"\nrevision = 1\n\n[package]\n"
+        # رأسٌ بوصفةٍ مكسورة، أو بلا وصفة: يُرفض برسالة، لا يمرّ ولا يفشل بخطأ Python.
+        self.commit(b"[llvm\n")
+        result, _ = self.run_changes()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("تعذّرت قراءةُ الوصفة", result.stdout)
+        self.git("rm", "-q", ci_decide.RECIPE_FILE)
+        self.git("commit", "-q", "-m", "x")
+        result, _ = self.run_changes()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("لا وصفةَ في HEAD", result.stdout)
+        # والأساسُ بلا وصفة، أو بوصفةٍ مكسورة: لا حزمَ منشورةً له. فبصماتٌ في الرأس تُرفض، وبلاها يمرّ.
+        for base in (None, b"[llvm\n"):
+            for head, code in ((filled, 1), (empty, 0)):
+                with self.subTest(base=base, head=head[-20:]):
+                    if base is not None:
+                        self.commit(base)
+                    self.commit(head)
+                    result, _ = self.run_changes()
+                    self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+                    if code:
+                        self.assertIn("لا وصفةَ مقروءةً في HEAD^1", result.stdout)
+                        self.assertNotIn("None", result.stdout)
+                    self.git("reset", "-q", "--hard", "HEAD^1" if base is None else "HEAD~2")
 
     def test_recipe_change_and_digest(self) -> None:
         self.commit(b"[llvm]\nversion = \"2\"\n\n[package]\n")
