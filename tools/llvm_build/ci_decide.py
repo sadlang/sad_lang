@@ -14,6 +14,8 @@
 #   وصفةٍ غيرِها. وإن وُجد حكمٌ كهذا قبل البناء (دفعٌ لم يمسّ الوصفة، أو وسمٌ أُعيد) أُخذ ولم يُعد البناء.
 # - والنشرُ يُرفض قبل البناء إن كان الإصدارُ باسمه منشورًا، أو بقي وسمُه من إصدارٍ حُذف: فالإصدارُ الثابتُ
 #   لا يُكتب فوقه، ولا يُعاد اسمُه.
+# - وطلبٌ يغيّر الوصفة واسمَ الإصدار (revision أو version) يُرفض إن بقيت في [package] بصمات، فهي لحزم اسمٍ آخر.
+#   أمّا هل يمسّ التغييرُ الحزمةَ فتُزاد المراجعة، فحكمُ كاتبه: التعليقُ لا يمسّها. ونسيانُها يرفضه النشرُ قبل البناء.
 # - والتشغيلُ اليدويّ لبعض المنصّات قياسٌ: يُسمّى عملُه «llvm (measure)»، فلا يمسّ الفحصَ الإلزاميّ.
 
 import hashlib
@@ -21,6 +23,7 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -64,6 +67,42 @@ def recipe_changes(files: list[str], same_toml: bool) -> list[str]:
     if same_toml:
         changed = [path for path in changed if path != RECIPE_FILE]
     return changed
+
+
+def recipe_at(rev: str, cwd: Path | None = None) -> dict | None:
+    out = git("show", f"{rev}:{RECIPE_FILE}", cwd=cwd)
+    if out.returncode != 0:
+        return None
+    try:
+        return tomllib.loads(out.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        raise Refused(f"تعذّرت قراءةُ الوصفة في {rev}: {error}") from None
+
+
+def check_package(base: str, head: str, cwd: Path | None = None) -> None:
+    # لطلبٍ غيّر الوصفة: إن تغيّر اسمُ الإصدار فـ[package] فارغ، فبصماتُه لحزم الاسم القديم، ولا حزمَ للجديد
+    # قبل نشره. والطلبُ الذي يزيد revision هو الذي يُفرغه، كما في تعليق الوصفة.
+    new = recipe_at(head, cwd)
+    if new is None:
+        raise Refused(f"لا وصفةَ في {head}: {RECIPE_FILE}")
+    if not new.get("package"):
+        return
+    # والأساسُ المكسورُ كالمفقود: لا حزمَ منشورةً له، ولا يُرفض الطلبُ الذي يصلحه.
+    try:
+        old = recipe_at(base, cwd)
+    except Refused:
+        old = None
+    if old is None:
+        raise Refused(f"لا وصفةَ مقروءةً في {base}، فلا حزمَ منشورةً لها، وفي [package] بصمات: أفرغه، "
+                      "وتُكتب البصماتُ بعد النشر")
+
+    def name(recipe: dict) -> str:
+        llvm = recipe.get("llvm", {})
+        return f"llvm-{llvm.get('version')}-{llvm.get('revision')}"
+
+    if name(old) != name(new):
+        raise Refused(f"تغيّر اسمُ الإصدار من {name(old)} إلى {name(new)}، وفي [package] بصماتٌ: أفرغه، "
+                      "فهي لحزم الاسم القديم، وتُكتب بصماتُ الجديد بعد نشره")
 
 
 def build_digest(cwd: Path | None = None) -> str:
@@ -250,6 +289,8 @@ def main() -> None:
                 if RECIPE_FILE in files:
                     same = build_llvm.same_recipe("HEAD^1", "HEAD")
             out = decide_changes(env, files, same)
+            if env.get("EVENT") == "pull_request" and out["recipe"] == "true":
+                check_package("HEAD^1", "HEAD")
             if env.get("EVENT") == "workflow_dispatch" and env.get("PUBLISH") == "true":
                 tag = f"llvm-{build_llvm.release_name(build_llvm.load_recipe()[0])}"
                 if not env.get("GH_REPO"):

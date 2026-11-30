@@ -142,6 +142,28 @@ jobs:
       - name: llvm script tests
         run: python -m unittest tools/llvm_build/test_build_llvm.py
 
+      # حزمةُ LLVM المنشورة لهذه المنصّة (ق‑٧)، بسكربت المتطوّع نفسِه: يعرف منصّتَه، وينزّلها ويطابق بصمتَها
+      # ويفكّها، ثمّ يفحصها بفحوص البناء نفسِها. فيثبت كلُّ طلبٍ أنّ كلَّ حزمةٍ تُفكّ على جهازٍ غيرِ الذي بُنيت عليه،
+      # وتعمل أداتُها، وتطابق الوصفة. ولا تُحفظ بين التشغيلات: التنزيلُ من الإصدار ثوانٍ، وحصّةُ ذاكرة المستودع
+      # لـccache. والفكُّ دقائق، فيتّسع له حدُّ العمل. ومراجعةُ وصفةٍ لم تُنشر بعد لا بصمةَ لها في [package]، فتُتخطّى بتنبيه.
+      - name: llvm package digest
+        id: llvm
+        run: |
+          sha=$(python -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb")).get("package", {}).get(sys.argv[2], ""))' \
+            tools/llvm_build/llvm_build.toml "${{ matrix.platform }}")
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          [ -n "$sha" ] || echo "::notice::لا بصمةَ لحزمة ${{ matrix.platform }} في [package]: لم تُنشر مراجعةُ الوصفة هذه بعد، فلا تُفحص"
+
+      - name: llvm package
+        if: steps.llvm.outputs.sha != ''
+        run: |
+          host=$(python -c 'import sys; sys.path.insert(0, "tools/llvm_build"); import fetch_llvm; print(fetch_llvm.this_host())')
+          if [ "$host" != "${{ matrix.platform }}" ]; then
+            echo "::error::fetch_llvm.py يرى هذا الجهاز $host، والمنصّة ${{ matrix.platform }}"
+            exit 1
+          fi
+          python tools/llvm_build/fetch_llvm.py --dest "$RUNNER_TEMP/llvm" --verify && rm -rf "$RUNNER_TEMP/llvm"
+
       # القاعدة ١٤: بناءان في مجلّدين جديدين يعطيان الشفرةَ المولَّدةَ نفسَها.
       - name: deterministic generated code
         run: |

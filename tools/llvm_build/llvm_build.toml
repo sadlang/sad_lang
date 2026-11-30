@@ -332,3 +332,9 @@ max_size = "2G"
 # بصمةُ كلّ حزمةٍ في إصدار llvm-<version>-<revision> من هذا المستودع، يتحقّق منها fetch_llvm.py قبل الفكّ.
 # تُكتب بعد أوّل نشرٍ من llvm.yml، من SHA256SUMS في الإصدار. وما لم يُكتب فلم يُنشر.
 [package]
+linux-x64 = "f17129689bc7d5c61fda5eb2f2b8128a6f7b090887861d37e31e16cad9b3d481"
+linux-arm64 = "9128556a5d42e10220e1b109155aabde01510c04f14fb7bf70def00b3b4c0bf2"
+macos-x64 = "3e24e80240baa407cb293f538c80d778ff49f3e3c1b0dcc4e09ef487e2aca1f7"
+macos-arm64 = "feeca4ddb4ff83d923fd36bd739145cb0d45c47e945536caf3a32a73e35915a4"
+windows-x64 = "60801e2579dc76687ced255f51d1848dc81742736c73290e7e6fff6f5cabb095"
+windows-arm64 = "ddefa02e4ba1f90988d80b31f150b2aca98e74e38a54f0ef3a90f1b1b1e5818a"
