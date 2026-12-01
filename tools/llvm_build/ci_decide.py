@@ -32,7 +32,7 @@ import hosts_matrix  # noqa: E402
 
 RECIPE_FILE = "tools/llvm_build/llvm_build.toml"
 RELEVANT = re.compile(r"^(tools/llvm_build/|\.github/workflows/llvm\.yml$)")
-IRRELEVANT = re.compile(r"^tools/llvm_build/(test_[^/]*\.py|fetch_llvm\.py|ci_decide\.py)$")
+IRRELEVANT = re.compile(r"^tools/llvm_build/(tests/.+|fetch_llvm\.py|ci_decide\.py)$")
 VERDICT = "llvm (verdict)"
 # نصُّ الملاحظة التي يكتبها الحكمُ الناجح، ويبحث عنها من يأخذ حكمًا سابقًا.
 NOTICE = "sad-llvm-recipe"
@@ -208,7 +208,7 @@ def unsafe_between(path: str) -> bool:
     if path.startswith(".github/"):
         return True
     return path.startswith("tools/llvm_build/") and not re.match(
-        r"^tools/llvm_build/(test_[^/]*\.py|fetch_llvm\.py)$", path)
+        r"^tools/llvm_build/(tests/.+|fetch_llvm\.py)$", path)
 
 
 def before_is_safe(repo: str, before: str, head: str) -> bool:
