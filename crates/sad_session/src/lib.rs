@@ -83,7 +83,7 @@ fn load_diagnostic(path: &Path, e: LoadError) -> Diagnostic {
         LoadError::PermissionDenied => Diagnostic::permission_denied(path),
         LoadError::InvalidFileName => Diagnostic::invalid_file_name(path),
         LoadError::InUse => Diagnostic::file_in_use(path),
-        // نصُّ نظام التشغيل في ملاحظةٍ تتبع الخطأ، لا في عنوانه (قرارُ المالك ٢٠٢٦-١١-٢٧).
+        // نصُّ نظام التشغيل في ملاحظةٍ تتبع الخطأ، لا في عنوانه (حُسم ٢٠٢٦-١١-٢٧).
         LoadError::Io(io) => {
             Diagnostic::read_failed(path).with_note(Diagnostic::system_detail(&io.to_string()))
         }
