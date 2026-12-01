@@ -7,7 +7,7 @@
 #   crate-deps             يفحص اتّجاهَ التبعيّة، ويولّد جدولَ crates/dependencies.md
 #   crate-deps --check     يفحص، ويفشل إن تقادم الجدول (للتكامل المستمرّ)
 #   ويرفض crate-deps كلَّ صندوقٍ خارجيّ: كلُّ تبعيّةٍ مسارٌ في crates/، ولا مصدرَ في Cargo.lock
-#   (ق‑٥، قرارُ المالك ٢٠٢٦-١١-٢٧: «لا صناديق خارجية واداة نكتبها»).
+#   (ق‑٥، حُسم ٢٠٢٦-١١-٢٧: «لا صناديق خارجية واداة نكتبها»).
 
 import argparse
 import json
@@ -332,7 +332,7 @@ def main() -> None:
     global ROOT, CRATES, DEPS_DOC, POLICY, DEPS
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, help="tree to check (default: this script's repo)")
-    # سياساتُ الطلب نفسِه: فالصندوقُ الجديد وسياستُه في طلبٍ واحد، وتغييرُ السياسة لا يمرّ إلّا بموافقة المالك
+    # سياساتُ الطلب نفسِه: فالصندوقُ الجديد وسياستُه في طلبٍ واحد، وتغييرُ السياسة لا يمرّ إلّا بموافقة أصحاب الشفرة
     # (CODEOWNERS، القاعدة ٢٠). أمّا شفرةُ الفحص فمن الفرع الأساسيّ، فلا يُضعفها الطلب (القاعدة ٨١).
     parser.add_argument("--policies", type=Path, help="folder of clippy_policy.toml and crate_deps.toml")
     sub = parser.add_subparsers(dest="command", required=True)

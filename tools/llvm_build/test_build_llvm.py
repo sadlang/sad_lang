@@ -1334,7 +1334,7 @@ class Workflow(Temp):
                 self.assertNotIn("$VERSION", steps[name]["run"])
 
     def test_publish_never_reads_cache(self) -> None:
-        # قرارُ المالك: بناءُ النشر لا يقرأ الذاكرة. فلا تُستعاد فيه، ويُعطى --ccache-cold فيرفض ما وجد.
+        # والقرار: بناءُ النشر لا يقرأ الذاكرة. فلا تُستعاد فيه، ويُعطى --ccache-cold فيرفض ما وجد.
         publish_if = self.yml["jobs"]["publish"]["if"]
         for ctx in self.cases():
             with self.subTest(publish=ctx["inputs.publish"], key=ctx["steps.ccache.outputs.key"]):
@@ -2092,7 +2092,7 @@ class Main(Temp):
         self.assertFalse(self.work.exists(), "--ccache-key كتب في مجلّد العمل")
 
     def test_ccache_changes_only_launcher(self) -> None:
-        # قرارُ المالك: أوامرُ البناء بـccache هي نفسُها بغيره، ويزيد أمرُ cmake المشغِّلَ وحده (ثلاثة تعريفاتٍ في
+        # والقرار: أوامرُ البناء بـccache هي نفسُها بغيره، ويزيد أمرُ cmake المشغِّلَ وحده (ثلاثة تعريفاتٍ في
         # آخره)، ويُصفَّر الإحصاءُ قبل ninja. والبيئةُ نفسُها بلا CCACHE_* الموروث، ومعها CCACHE_CONFIGPATH وحده.
         self.mac()
         self.main("--host", "macos-x64", "--work", str(self.work), "--jobs", "3", "--deadline-minutes", "5")
