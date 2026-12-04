@@ -167,15 +167,22 @@ jobs:
       # القاعدة ١٤: بناءان في مجلّدين جديدين يعطيان الشفرةَ المولَّدةَ نفسَها.
       - name: deterministic generated code
         run: |
-          CARGO_TARGET_DIR=target/det_a cargo build --locked -p sad_diagnostics -p sad_span
-          CARGO_TARGET_DIR=target/det_b cargo build --locked -p sad_diagnostics -p sad_span
-          for f in catalog.rs source_file.rs; do
+          CARGO_TARGET_DIR=target/det_a cargo build --locked -p sad_diagnostics -p sad_span -p sad_unicode
+          CARGO_TARGET_DIR=target/det_b cargo build --locked -p sad_diagnostics -p sad_span -p sad_unicode
+          for f in catalog.rs source_file.rs normalization.rs; do
             a=$(find target/det_a -path "*/out/$f")
             b=$(find target/det_b -path "*/out/$f")
             [ -n "$a" ] && [ -n "$b" ] || { echo "generated $f not found"; exit 1; }
             [ "$(echo "$a" | wc -l)" -eq 1 ] && [ "$(echo "$b" | wc -l)" -eq 1 ] || { echo "ambiguous $f"; exit 1; }
             cmp "$a" "$b"
           done
+
+      # ملفّاتُ Unicode هي المنشورةُ في unicode.org بايتًا بايتًا (ق‑٨): فـUnicodeData.txt بلا رأسِ إصدار،
+      # والبصمةُ هي التي تكشف ملفًّا من إصدارٍ آخر أو ملفًّا عُدِّل. وmacOS بلا sha256sum، ففيه shasum.
+      - name: unicode data digests
+        working-directory: data/unicode
+        run: |
+          if command -v sha256sum >/dev/null; then sha256sum -c SHA256SUMS; else shasum -a 256 -c SHA256SUMS; fi
 
       # لا CRLF ولا نهاياتٍ مختلطة في الشفرة والبيانات، إلّا الاختباراتِ الذهبيّة التي تحملها عمدًا.
       - name: line endings

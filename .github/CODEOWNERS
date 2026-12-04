@@ -17,3 +17,6 @@
 /data/                                @SalehKadah
 /crates/sad_diagnostics/catalog_gen.rs @SalehKadah
 /crates/sad_span/source_gen.rs        @SalehKadah
+# ومولّدُ جداول Unicode وبرنامجُ بنائه: ما يقرّر التطبيعَ وما يرفضه من ملفّات Unicode (ق‑٨).
+/crates/sad_unicode/ucd_gen.rs        @SalehKadah
+/crates/sad_unicode/build.rs          @SalehKadah
