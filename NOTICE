@@ -3,3 +3,8 @@ Copyright 2026 The Sad Language Contributors
 
 This product is licensed under the Apache License, Version 2.0, with LLVM
 Exceptions (SPDX: Apache-2.0 WITH LLVM-exception). See the LICENSE file.
+
+This product includes data files from the Unicode Character Database,
+version 18.0.0, in data/unicode/, and tables generated from them.
+Copyright (c) 1991-2026 Unicode, Inc. Licensed under the Unicode License v3.
+See data/unicode/LICENSE.txt.
