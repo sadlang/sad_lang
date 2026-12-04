@@ -63,9 +63,10 @@ deps = ["sad_check", "sad_unicode"]
 layer = 3
 deps = ["sad_check", "sad_toml", "sad_span", "sad_unicode", "sad_bidi"]
 
+# وsad_toml لـbuild.rs، يقرأ سياسةَ المعرّف من data/identifiers.toml (ق‑١١ أ، القاعدة ٤٤).
 [crates.sad_lexer]
 layer = 4
-deps = ["sad_check", "sad_span", "sad_unicode", "sad_diagnostics"]
+deps = ["sad_check", "sad_toml", "sad_span", "sad_unicode", "sad_diagnostics"]
 
 [crates.sad_ast]
 layer = 4

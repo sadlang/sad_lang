@@ -60,7 +60,7 @@
 | 2 الاتّجاه | `sad_bidi` | `sad_check`, `sad_unicode` |
 | 3 التشخيص | `sad_diagnostics` | `sad_check`, `sad_toml`, `sad_span`, `sad_unicode`, `sad_bidi` |
 | 4 اللفظ والشجرة والربط والبروتوكول | `sad_ast` | `sad_check`, `sad_arena`, `sad_span` |
-| 4 اللفظ والشجرة والربط والبروتوكول | `sad_lexer` | `sad_check`, `sad_span`, `sad_unicode`, `sad_diagnostics` |
+| 4 اللفظ والشجرة والربط والبروتوكول | `sad_lexer` | `sad_check`, `sad_toml`, `sad_span`, `sad_unicode`, `sad_diagnostics` |
 | 4 اللفظ والشجرة والربط والبروتوكول | `sad_link` | `sad_check`, `sad_unicode`, `sad_diagnostics`, `sad_llvm` |
 | 4 اللفظ والشجرة والربط والبروتوكول | `sad_worker_protocol` | `sad_check`, `sad_span`, `sad_diagnostics` |
 | 5 النحو | `sad_parser` | `sad_check`, `sad_arena`, `sad_span`, `sad_unicode`, `sad_diagnostics`, `sad_lexer`, `sad_ast` |
