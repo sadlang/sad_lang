@@ -4,6 +4,8 @@
 //! يأخذ نصَّ UnicodeData.txt ونصَّ CompositionExclusions.txt، ويُرجع شفرةَ normalization.rs:
 //! - CCC: رتبةُ التركيب القانونيّة لكلّ محرفٍ رتبتُه غيرُ صفر.
 //! - CANONICAL وCOMPATIBILITY: التفكيكُ الكامل لكلّ محرف، مفكَّكًا إلى آخره هنا لا وقتَ التشغيل.
+//! - WORD: محارفُ الاسم عدا `_`، من الحروف أو العلامات أو الأرقام (General_Category L وM وN)، مدياتٍ مدمجة.
+//! - LETTER: الحروفُ منها وحدها (L).
 //! - COMPOSE: أزواجُ التركيب الأوّليّ، بعد حذف المستثنى من التركيب تامًّا (Full_Composition_Exclusion).
 //! - UNICODE_VERSION من رأس CompositionExclusions.txt.
 //!
@@ -21,6 +23,20 @@ const COMPAT_TAGS: &[&str] = &[
     "vertical", "wide", "narrow", "small", "square", "fraction", "compat",
 ];
 
+// القيمُ الثلاثون لحقل الصنف العامّ (General_Category) في UnicodeData.txt.
+const GENERAL_CATEGORIES: &[&str] = &[
+    "Lu", "Ll", "Lt", "Lm", "Lo", "Mn", "Mc", "Me", "Nd", "Nl", "No", "Pc", "Pd", "Ps", "Pe", "Pi",
+    "Pf", "Po", "Sm", "Sc", "Sk", "So", "Zs", "Zl", "Zp", "Cc", "Cf", "Cs", "Co", "Cn",
+];
+
+/// نصفا الزوج البديل: ليسا محرفين، فلا يدخلان جدولَ محارف الاسم مهما كان صنفُهما.
+const SURROGATE_FIRST: u32 = 0xD800;
+const SURROGATE_LAST: u32 = 0xDFFF;
+
+/// محارفُ الاسم عدا `_`: الحروفُ والعلاماتُ والأرقام. ومنها يُعرف أين تنتهي مفردةُ المعرّف.
+const WORD_CLASSES: &[char] = &['L', 'M', 'N'];
+const LETTER_CLASSES: &[char] = &['L'];
+
 struct Entry {
     ccc: u8,
     /// التفكيكُ بمستوًى واحد كما في الملفّ، ووسمُه: صحيحٌ إن كان تفكيكَ توافق.
@@ -31,6 +47,8 @@ struct Entry {
 struct Data {
     entries: BTreeMap<u32, Entry>,
     ranges: Vec<(u32, u32)>,
+    /// كلُّ محرفٍ ومدًى مذكورٍ وصنفُه العامّ.
+    categories: Vec<(u32, u32, String)>,
 }
 
 impl Data {
@@ -122,6 +140,8 @@ pub(crate) fn generate(unicode_data: &str, exclusions: &str) -> Result<String, S
     out.push_str("];\n\n");
     write_decompositions(&mut out, "CANONICAL", &canonical)?;
     write_decompositions(&mut out, "COMPATIBILITY", &compatibility)?;
+    write_classes(&mut out, "WORD", &data, WORD_CLASSES)?;
+    write_classes(&mut out, "LETTER", &data, LETTER_CLASSES)?;
     out.push_str("const COMPOSE: &[(char, char, char)] = &[\n");
     for (&(first, second), &composite) in &compose {
         out.push_str(&format!(
@@ -156,7 +176,8 @@ fn version(exclusions: &str) -> Result<(u8, u8, u8), String> {
 fn parse_unicode_data(text: &str) -> Result<Data, String> {
     let mut entries = BTreeMap::new();
     let mut ranges = Vec::new();
-    let mut open_range: Option<(u32, String)> = None;
+    let mut categories = Vec::new();
+    let mut open_range: Option<(u32, String, String)> = None;
     for (index, line) in text.lines().enumerate() {
         let at = || format!("UnicodeData.txt line {}", index + 1);
         if line.is_empty() {
@@ -175,6 +196,10 @@ fn parse_unicode_data(text: &str) -> Result<Data, String> {
         let ccc = decimal(fields[3])
             .ok_or_else(|| format!("{}: bad combining class {:?}", at(), fields[3]))?;
         let name = fields[1];
+        let category = fields[2];
+        if !GENERAL_CATEGORIES.contains(&category) {
+            return Err(format!("{}: unknown general category {category:?}", at()));
+        }
 
         // المدى يُذكر بسطرين «<الاسم, First>» و«<الاسم, Last>»، ولا رتبةَ له ولا تفكيك.
         let range_first = name
@@ -192,14 +217,25 @@ fn parse_unicode_data(text: &str) -> Result<Data, String> {
         }
         match (range_first, range_last, open_range.take()) {
             (Some(n), None, None) => {
-                open_range = Some((raw, n.to_owned()));
+                open_range = Some((raw, n.to_owned(), category.to_owned()));
                 continue;
             }
-            (None, Some(n), Some((start, open))) if n == open && start < raw => {
+            (None, Some(n), Some((start, open, open_category))) if n == open && start < raw => {
                 if let Some((&cp, _)) = entries.range(start..=raw).next() {
                     return Err(format!("{}: U+{cp:04X} inside the range", at()));
                 }
+                if open_category != category {
+                    return Err(format!("{}: range bounds differ in general category", at()));
+                }
+                // ونصفا الزوج البديل ليسا محرفين، فلا يدخلان جدولًا إلّا بصنفهما Cs.
+                if start <= SURROGATE_LAST && raw >= SURROGATE_FIRST && category != "Cs" {
+                    return Err(format!(
+                        "{}: surrogate range in general category {category}",
+                        at()
+                    ));
+                }
                 ranges.push((start, raw));
+                categories.push((start, raw, category.to_owned()));
                 continue;
             }
             (None, None, None) => {}
@@ -218,9 +254,11 @@ fn parse_unicode_data(text: &str) -> Result<Data, String> {
         if ranges.iter().any(|&(a, b)| (a..=b).contains(&cp)) {
             return Err(format!("{}: U+{cp:04X} inside a range", at()));
         }
-        if entries.insert(cp, Entry { ccc, decomposition }).is_some() {
+        let entry = Entry { ccc, decomposition };
+        if entries.insert(cp, entry).is_some() {
             return Err(format!("{}: U+{cp:04X} listed twice", at()));
         }
+        categories.push((cp, cp, category.to_owned()));
     }
     if open_range.is_some() {
         return Err("UnicodeData.txt: range without its last line".to_owned());
@@ -228,7 +266,44 @@ fn parse_unicode_data(text: &str) -> Result<Data, String> {
     if entries.is_empty() {
         return Err("UnicodeData.txt: no characters".to_owned());
     }
-    Ok(Data { entries, ranges })
+    Ok(Data {
+        entries,
+        ranges,
+        categories,
+    })
+}
+
+/// جدولُ ما أوّلُ صنفه من `classes`: المحارفُ والمدياتُ مرتّبةً، وما تجاور منها مدًى واحد.
+fn write_classes(
+    out: &mut String,
+    name: &str,
+    data: &Data,
+    classes: &[char],
+) -> Result<(), String> {
+    let mut spans: Vec<(u32, u32)> = data
+        .categories
+        .iter()
+        .filter(|(_, _, category)| category.starts_with(classes))
+        .map(|&(start, end, _)| (start, end))
+        .collect();
+    spans.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::new();
+    for (start, end) in spans {
+        match merged.last_mut() {
+            Some(last) if last.1.checked_add(1) == Some(start) => last.1 = end,
+            _ => merged.push((start, end)),
+        }
+    }
+    out.push_str(&format!("const {name}: &[(char, char)] = &[\n"));
+    for (start, end) in merged {
+        out.push_str(&format!(
+            "    ({}, {}),\n",
+            char_lit(start)?,
+            char_lit(end)?
+        ));
+    }
+    out.push_str("];\n\n");
+    Ok(())
 }
 
 /// الحقلُ السادس: فارغ، أو «<وسم> نقاط» لتفكيك التوافق، أو «نقاط» للتفكيك القانونيّ.

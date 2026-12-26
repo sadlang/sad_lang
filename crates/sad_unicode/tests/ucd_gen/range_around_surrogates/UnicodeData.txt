@@ -1,0 +1,3 @@
+0041;X;Lu;0;L;;;;;N;;;;;
+D7FF;<Test Range, First>;Lo;0;L;;;;;N;;;;;
+E000;<Test Range, Last>;Lo;0;L;;;;;N;;;;;

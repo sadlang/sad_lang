@@ -22,6 +22,33 @@ pub fn canonical_combining_class(c: char) -> u8 {
         .map_or(0, |i| CCC[i].1)
 }
 
+/// محرفُ اسمٍ عدا `_`: من الحروف أو العلامات أو الأرقام في Unicode (General_Category L وM وN).
+/// و`_` من سياسة ص، فيزيدها `sad_lexer`.
+/// والجدولُ في الملفّ المولَّد نفسِه، فهو من UnicodeData.txt كجداول التطبيع.
+pub fn is_word(c: char) -> bool {
+    in_table(WORD, c)
+}
+
+/// حرفٌ في Unicode (General_Category L)، ومنه التطويل، لا العلاماتُ ولا الأرقام.
+pub fn is_letter(c: char) -> bool {
+    in_table(LETTER, c)
+}
+
+/// أفي مدًى من جدولٍ مدياتُه مرتّبةٌ لا تتداخل.
+fn in_table(table: &[(char, char)], c: char) -> bool {
+    table
+        .binary_search_by(|&(start, end)| {
+            if end < c {
+                std::cmp::Ordering::Less
+            } else if start > c {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
 // نصُّ ASCII ثابتٌ في الصيغ الأربع: لا تفكيكَ لمحارفه ولا رتبة، فتنسخه الدوالُّ الأربعُ كما هو.
 
 /// التفكيكُ القانونيّ (NFD).

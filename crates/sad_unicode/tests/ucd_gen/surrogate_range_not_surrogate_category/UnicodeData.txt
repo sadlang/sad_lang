@@ -1,0 +1,3 @@
+0041;X;Lu;0;L;;;;;N;;;;;
+D800;<Test Surrogate, First>;Lo;0;L;;;;;N;;;;;
+DB7F;<Test Surrogate, Last>;Lo;0;L;;;;;N;;;;;
