@@ -1,10 +1,12 @@
-//! جداولُ Unicode المثبَّتة (ق‑٨): التطبيعُ بصيغه الأربع، وتهريبُ المحارف الخفيّة عند العرض (ق‑٦ ز).
+//! جداولُ Unicode المثبَّتة (ق‑٨): التطبيعُ بصيغه الأربع، ومحارفُ الاسم (عدا `_`) والحروفُ منها، وتهريبُ المحارف الخفيّة عند العرض (ق‑٦ ز).
 
 #![forbid(unsafe_code)]
 
 mod normalize;
 
-pub use normalize::{UNICODE_VERSION, canonical_combining_class, nfc, nfd, nfkc, nfkd};
+pub use normalize::{
+    UNICODE_VERSION, canonical_combining_class, is_letter, is_word, nfc, nfd, nfkc, nfkd,
+};
 
 /// نطاقاتُ المحارف الخفيّة التي لا يراها القارئ، أو التي تغيّر ما حولها: محارفُ التحكّم بالاتّجاه،
 /// والمحارفُ صفريّةُ العرض، وفاصلا السطر والفقرة، والوسوم.

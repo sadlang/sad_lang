@@ -1,0 +1,35 @@
+# محارفُ الاسم عدا `_`: الحروفُ والعلاماتُ والأرقام (L وM وN). يكتبها إنسان (القاعدة ٤٥)، والعرّافةُ صنفُ كلّ
+# محرفٍ في UnicodeData.txt، مكتوبًا بجانبه.
+#
+# كلُّ سطر: نقطةُ الترميز، ثمّ صنفُها، ثمّ `word` إن كانت منها وإلّا `other`.
+
+0041 Lu word
+0627 Lo word
+06CC Lo word
+03B1 Ll word
+01C5 Lt word
+0640 Lm word
+064E Mn word
+0654 Mn word
+0903 Mc word
+20DD Me word
+0663 Nd word
+06F4 Nd word
+FF11 Nd word
+2160 Nl word
+00B2 No word
+FEFB Lo word
+4E00 Lo word
+AC00 Lo word
+
+005F Pc other
+0020 Zs other
+002E Po other
+002B Sm other
+060C Po other
+066B Po other
+066C Po other
+200F Cf other
+FEFF Cf other
+E000 Co other
+0378 Cn other
