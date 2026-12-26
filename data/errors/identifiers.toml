@@ -1,6 +1,73 @@
-# عائلةُ معرفات 600: التسميةُ والهمزة (ك‑١). والصيغةُ في catalog.toml.
+# عائلةُ معرفات 600: التسميةُ والهمزة (ك‑١، ق‑١١ أ وب). والصيغةُ في catalog.toml.
 schema = 1
 
 [family]
 number = 600
 name = "معرفات"
+
+[[error]]
+code = 600001
+id = "LookalikeCharacter"
+name = "معرفات.محرف_شبيه"
+page = "reference/errors/identifiers/600001"
+severity = "error"
+message = "«{found}» ({code_point}) ليس من محارف المعرّف: اكتب «{suggestion}»"
+params = [
+    { name = "found", kind = "text" },
+    { name = "code_point", kind = "text" },
+    { name = "suggestion", kind = "text" },
+]
+
+[[error]]
+code = 600002
+id = "LetterNotAllowed"
+name = "معرفات.حرف_غير_مقبول"
+page = "reference/errors/identifiers/600002"
+severity = "error"
+message = "«{found}» ({code_point}) ليس من حروف المعرّف"
+params = [
+    { name = "found", kind = "text" },
+    { name = "code_point", kind = "text" },
+]
+
+[[error]]
+code = 600003
+id = "LoneHamzaMark"
+name = "معرفات.همزة_منفردة"
+page = "reference/errors/identifiers/600003"
+severity = "error"
+message = "علامةُ الهمزة أو المدّ ({code_point}) لم تتركّب مع الحرف قبلها"
+params = [{ name = "code_point", kind = "text" }]
+
+[[error]]
+code = 600004
+id = "NoLetters"
+name = "معرفات.بلا_حروف"
+page = "reference/errors/identifiers/600004"
+severity = "error"
+message = "لا حرفَ في المعرّف «{text}»"
+params = [{ name = "text", kind = "text" }]
+
+[[error]]
+code = 600005
+id = "StartsWithDigit"
+name = "معرفات.يبدا_برقم"
+page = "reference/errors/identifiers/600005"
+severity = "error"
+message = "المعرّفُ لا يبدأ برقم: اكتب «{suggestion}» بدل «{found}»"
+params = [
+    { name = "suggestion", kind = "text" },
+    { name = "found", kind = "text" },
+]
+
+[[error]]
+code = 600006
+id = "MixedDigits"
+name = "معرفات.ارقام_مختلطة"
+page = "reference/errors/identifiers/600006"
+severity = "error"
+message = "أرقامُ المعرّف «{found}» من مجموعتين: اكتب «{suggestion}»"
+params = [
+    { name = "found", kind = "text" },
+    { name = "suggestion", kind = "text" },
+]
