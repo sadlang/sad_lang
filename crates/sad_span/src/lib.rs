@@ -35,6 +35,39 @@ impl FileId {
     }
 }
 
+/// موضعٌ في ملفّ: إزاحتا بايتٍ من أوّل نصّه بعد علامة ترتيب البايتات، من `start` إلى ما قبل `end` (ق‑٦ و).
+/// والسطرُ والعمودُ يُحسبان منه عند العرض.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Span {
+    file: FileId,
+    start: u32,
+    end: u32,
+}
+
+impl Span {
+    /// موضعٌ من `start` إلى ما قبل `end`، و`start` لا يتجاوز `end`. ولا يُقارن بطول الملفّ، فلا يحتاج
+    /// إلى خريطة المصادر.
+    pub fn new(file: FileId, start: u32, end: u32) -> Self {
+        sad_check::sad_check!(start <= end, "span {start}..{end}");
+        Self { file, start, end }
+    }
+
+    /// الملفّ.
+    pub const fn file(self) -> FileId {
+        self.file
+    }
+
+    /// إزاحةُ أوّل بايت.
+    pub const fn start(self) -> u32 {
+        self.start
+    }
+
+    /// الإزاحةُ بعد آخر بايت.
+    pub const fn end(self) -> u32 {
+        self.end
+    }
+}
+
 /// ملفُّ مصدرٍ مقروء.
 #[derive(Debug)]
 pub struct SourceFile {
@@ -231,6 +264,28 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn span_keeps_its_file_and_offsets() {
+        let mut map = SourceMap::new(0);
+        let file = map.add(SourceFile {
+            path: PathBuf::from("a"),
+            text: "abc".to_owned(),
+        });
+        let span = Span::new(file, 1, 3);
+        sad_check!(span.file() == file && span.start() == 1 && span.end() == 3);
+        sad_check!(Span::new(file, 2, 2).start() == 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "span 3..1")]
+    fn a_span_ending_before_it_starts_is_a_bug() {
+        let file = SourceMap::new(0).add(SourceFile {
+            path: PathBuf::from("a"),
+            text: "abc".to_owned(),
+        });
+        let _ = Span::new(file, 3, 1);
     }
 
     #[test]
