@@ -49,6 +49,10 @@ version = "0.0.0"
 [[package]]
 name = "sad_lexer"
 version = "0.0.0"
+dependencies = [
+ "sad_check",
+ "sad_toml",
+]
 
 [[package]]
 name = "sad_link"
