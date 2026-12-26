@@ -622,7 +622,7 @@ fn render(digits: &[char], severity_words: &[String], errors: &[Error]) -> Strin
         );
         let _ = writeln!(
             w,
-            "        Self {{ id: ErrorId::{}, args: vec![{}], notes: Vec::new() }}",
+            "        Self::new(ErrorId::{}, vec![{}])",
             e.id,
             values.join(", ")
         );

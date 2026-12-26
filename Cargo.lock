@@ -27,6 +27,7 @@ name = "sad_diagnostics"
 version = "0.0.0"
 dependencies = [
  "sad_check",
+ "sad_span",
  "sad_toml",
  "sad_unicode",
 ]
