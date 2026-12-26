@@ -1,6 +1,7 @@
 //! محرّكُ التشخيص الواحد، وشفرةُ فهرس الأخطاء المولَّدة من data/ (ق‑٦).
 //!
-//! التشخيصُ سجلٌّ لا نصّ: معرِّفُ الخطأ ووسائطُه. والنصُّ يُبنى منه عند العرض وحده (ق‑٦ و).
+//! التشخيصُ سجلٌّ لا نصّ: معرِّفُ الخطأ ووسائطُه، وموضعُه وتعديلُه الجاهز إن كانا له.
+//! والنصُّ يُبنى منه عند العرض وحده (ق‑٦ و). وعرضُ الموضع ومقطعِ الشفرة لم يُكتب بعد.
 //! ولكلّ خطأٍ في data/errors/ (ملفٌّ لكلّ عائلة) دالّةٌ مولَّدةٌ تبنيه بمعاملاتٍ مسمّاة، مثل
 //! `Diagnostic::file_not_found(path)`.
 //!
@@ -8,6 +9,8 @@
 //! أمّا ترتيبُ السطر بصريًّا للطرفيّة، وعزلُ المعامل المُدرج (القاعدة ٥٠)، فيأتيان مع sad_bidi.
 
 #![forbid(unsafe_code)]
+
+use sad_span::Span;
 
 include!(concat!(env!("OUT_DIR"), "/catalog.rs"));
 
@@ -53,15 +56,69 @@ pub enum Arg {
     Path(std::path::PathBuf),
 }
 
+/// تعديلٌ جاهز: نصٌّ يحلّ محلَّ موضعه، يطبّقه المحرّرُ بنقرة (ق‑٦ ب).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Suggestion {
+    span: Span,
+    replacement: String,
+}
+
+impl Suggestion {
+    /// الموضعُ الذي يُستبدل.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// النصُّ الذي يحلّ محلَّه.
+    pub fn replacement(&self) -> &str {
+        &self.replacement
+    }
+}
+
 /// تشخيصٌ واحد.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
     id: ErrorId,
     args: Vec<Arg>,
     notes: Vec<Diagnostic>,
+    span: Option<Span>,
+    suggestion: Option<Suggestion>,
 }
 
 impl Diagnostic {
+    /// تبنيه الدوالُّ المولَّدة من الفهرس وحدها، بلا موضعٍ ولا اقتراح.
+    fn new(id: ErrorId, args: Vec<Arg>) -> Self {
+        Self {
+            id,
+            args,
+            notes: Vec::new(),
+            span: None,
+            suggestion: None,
+        }
+    }
+
+    /// يضع موضعَه في الملفّ. والخطأُ الذي يخصّ الملفَّ كلَّه، كأخطاء القراءة، بلا موضع.
+    pub fn at(mut self, span: Span) -> Self {
+        self.span = Some(span);
+        self
+    }
+
+    /// موضعُه، إن كان له.
+    pub fn span(&self) -> Option<Span> {
+        self.span
+    }
+
+    /// يضع تعديلًا جاهزًا: `replacement` يحلّ محلَّ `span`.
+    pub fn with_suggestion(mut self, span: Span, replacement: String) -> Self {
+        self.suggestion = Some(Suggestion { span, replacement });
+        self
+    }
+
+    /// تعديلُه الجاهز، إن كان له.
+    pub fn suggestion(&self) -> Option<&Suggestion> {
+        self.suggestion.as_ref()
+    }
+
     /// معرِّفُ الخطأ.
     pub fn id(&self) -> ErrorId {
         self.id

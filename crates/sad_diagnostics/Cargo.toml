@@ -15,6 +15,7 @@ sad_unicode = { version = "0.0.0", path = "../sad_unicode" }
 
 [dependencies]
 sad_check = { version = "0.0.0", path = "../sad_check" }
+sad_span = { version = "0.0.0", path = "../sad_span" }
 sad_unicode = { version = "0.0.0", path = "../sad_unicode" }
 
 [dev-dependencies]
