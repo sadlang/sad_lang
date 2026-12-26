@@ -12,6 +12,11 @@ workspace = true
 [build-dependencies]
 sad_toml = { version = "0.0.0", path = "../sad_toml" }
 
+[dependencies]
+sad_check = { version = "0.0.0", path = "../sad_check" }
+sad_diagnostics = { version = "0.0.0", path = "../sad_diagnostics" }
+sad_span = { version = "0.0.0", path = "../sad_span" }
+sad_unicode = { version = "0.0.0", path = "../sad_unicode" }
+
 [dev-dependencies]
-sad_check = { path = "../sad_check" }
 sad_toml = { path = "../sad_toml" }
