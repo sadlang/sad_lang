@@ -240,9 +240,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn file_errors_keep_their_codes() {
+    fn errors_keep_their_codes() {
         // الرموزُ ثابتةٌ لا تتغيّر (ق‑٦ أ، القاعدة ٤٧).
         let pairs = [
+            (ErrorId::LookalikeCharacter, 600_001),
+            (ErrorId::LetterNotAllowed, 600_002),
+            (ErrorId::LoneHamzaMark, 600_003),
+            (ErrorId::NoLetters, 600_004),
+            (ErrorId::StartsWithDigit, 600_005),
+            (ErrorId::MixedDigits, 600_006),
             (ErrorId::NoInputFile, 700_001),
             (ErrorId::TooManyInputs, 700_002),
             (ErrorId::WrongExtension, 700_003),
@@ -263,7 +269,11 @@ mod tests {
         ];
         for (id, code) in pairs {
             sad_check!(id.code() == code, "{id:?}");
-            let folder = if code < 800_000 { "files" } else { "compiler" };
+            let folder = match code / 100_000 {
+                6 => "identifiers",
+                7 => "files",
+                _ => "compiler",
+            };
             sad_check!(
                 id.page() == format!("reference/errors/{folder}/{code}"),
                 "{id:?}"
